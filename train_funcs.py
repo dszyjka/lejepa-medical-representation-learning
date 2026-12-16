@@ -179,10 +179,10 @@ def train_model(
             history[k].append(v)
 
         marker = ""
-        if metrics["auroc"] > best_auroc:
-        #if val_loss < best_val_loss:
-            #best_val_loss = val_loss
-            best_auroc = metrics['auroc']
+        #if metrics["auroc"] > best_auroc:
+        if val_loss < best_val_loss:
+            best_val_loss = val_loss
+            #best_auroc = metrics['auroc']
             best_probe_weights = {
                 k: v.detach().cpu().clone()
                 for k, v in model.probe.state_dict().items()
@@ -298,10 +298,10 @@ def train_LeJEPA(net, sigreg, probe, train_loader, test_loader, epochs, lr, eta_
             test_auroc = roc_auc_score(y_true, y_probs)
 
             test_acc = correct / total_samples
-            # if test_acc > best_test_acc:
-            if test_auroc > best_test_auroc:
+            if test_acc > best_test_acc:
+            #if test_auroc > best_test_auroc:
                 best_test_acc = test_acc
-                best_test_auroc = test_auroc
+                #best_test_auroc = test_auroc
                 save_LeJEPA(net, probe, opt, scheduler, scaler, epoch, test_acc, filename)
     
             print(
