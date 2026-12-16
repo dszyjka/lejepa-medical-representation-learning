@@ -5,12 +5,7 @@ print(f'xet: {os.environ.get("HF_HUB_DISABLE_XET")}')
 import numpy as np
 from pathlib import Path
 import SimpleITK as sitk
-from huggingface_hub import hf_hub_download
-from huggingface_hub.utils import disable_progress_bars
 import pandas as pd
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import threading
-from tqdm import tqdm
 from ctrate_download_handler import run_download
 
 
@@ -61,10 +56,7 @@ def prepare_cardiomegaly_views(seg_path, img, filename, meta_idx):
     
     np.save(out_file, slices_hu)
 
-if __name__ == '__main__': 
-    disable_progress_bars()
-    hf_token = os.environ.get("HF_TOKEN")
-
+if __name__ == '__main__':
     downloded_views_path = Path("/DATA512/ct-rate/cardiomegaly-views")
     already_downloaded = np.array([
         el.name.replace(".npy", ".nii.gz") for el in downloded_views_path.rglob("*.npy")
