@@ -6,25 +6,16 @@ import numpy as np
 from pathlib import Path
 import SimpleITK as sitk
 import pandas as pd
-from ctrate_download_handler import run_download
+from ctrate_downloader import run_download
 
 
 OUT_DIR = Path('/DATA512/ct-rate/cardiomegaly-views')
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-metadata = pd.read_csv('/DATA512/ct-rate/train_metadata.csv')
-meta_idx = metadata.set_index('VolumeName')
-
-seg_path = Path('/DATA512/ct-rate/dataset/ts_seg/ts_total/train_fixed/')
-
 def prepare_cardiomegaly_views(seg_path, img, filename, meta_idx):
     out_file = OUT_DIR / f"{filename.removesuffix('.nii.gz')}.npy"
     if out_file.exists():
         return 1
-    
-    parts = filename.split('_')
-    patient_id = f'{parts[0]}_{parts[1]}'
-    sub = f'{patient_id}_{parts[2]}'
     
     seg = sitk.GetArrayFromImage(sitk.ReadImage(str(seg_path)))
     
@@ -47,8 +38,6 @@ def prepare_cardiomegaly_views(seg_path, img, filename, meta_idx):
     
     del seg
     
-    # img_path = f'/DATA512/ct-rate/dataset/train/{patient_id}/{sub}/{filename}'
-    # img = sitk.GetArrayFromImage(sitk.ReadImage(str(img_path)))
     row = meta_idx.loc[filename]
     slope, intercept = float(row.RescaleSlope), float(row.RescaleIntercept)
     

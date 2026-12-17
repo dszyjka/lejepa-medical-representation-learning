@@ -9,11 +9,6 @@ import threading
 from tqdm import tqdm
 import os
 
-metadata = pd.read_csv('/DATA512/ct-rate/train_metadata.csv')
-meta_idx = metadata.set_index('VolumeName')
-
-seg_path = Path('/DATA512/ct-rate/dataset/ts_seg/ts_total/train_fixed/')
-
 def get_from_hf(name, hf_token, directory_name, repo_id):
     folder1 = name.split('_')[0]
     folder2 = name.split('_')[1]
@@ -52,6 +47,9 @@ def process_scan(scan, hf_token, file_lock, prepare_views_func):
     repo_id = "ibrahimhamamci/CT-RATE"
     directory_name = "dataset/train/"
     # directory_name = "dataset/test"
+    
+    metadata = pd.read_csv('/DATA512/ct-rate/train_metadata.csv')
+    meta_idx = metadata.set_index('VolumeName')
 
     status = "Ok"
     img = None
