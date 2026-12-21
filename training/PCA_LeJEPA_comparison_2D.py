@@ -323,7 +323,7 @@ def main():
     pca_model.train(pca_non_linear_probe, "pca_with_non_linear_probe")
 
     # ConvNeXt is much more memory efficient, works well with Config.bs = 128
-    net = ConvNextEncoder(proj_dim=cfg.proj_dim).to("cuda")
+    net = ConvNextEncoder(proj_dim=cfg.proj_dim, in_chans=1).to("cuda")
 
     probe = nn.Sequential(nn.LayerNorm(512), nn.Linear(512, 6)).to("cuda")
     sigreg = SIGReg().to("cuda")

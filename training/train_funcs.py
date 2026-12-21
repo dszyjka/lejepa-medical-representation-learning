@@ -179,10 +179,11 @@ def train_model(
             history[k].append(v)
 
         marker = ""
-        #if metrics["auroc"] > best_auroc:
+        if metrics["auroc"] > best_auroc:
+            best_auroc = metrics['auroc']
+            
         if val_loss < best_val_loss:
             best_val_loss = val_loss
-            #best_auroc = metrics['auroc']
             best_probe_weights = {
                 k: v.detach().cpu().clone()
                 for k, v in model.probe.state_dict().items()
@@ -211,102 +212,102 @@ def save_LeJEPA(net, probe, opt, scheduler, scaler, epoch, test_acc, filename):
 
     torch.save(model_state, filename)
 
-def train_LeJEPA(net, sigreg, probe, train_loader, test_loader, epochs, lr, eta_min, lamb, filename):
+def train_LeJEPA(net, sigreg, probe, train_loader, val_loader, epochs, lr, eta_min, lamb, filename):
     # Optimizer and scheduler
-        g1 = {"params": net.parameters(), "lr": lr, "weight_decay": 5e-2}
-        g2 = {"params": probe.parameters(), "lr": 1e-3, "weight_decay": 1e-7}
-        opt = torch.optim.AdamW([g1, g2])
+    g1 = {"params": net.parameters(), "lr": lr, "weight_decay": 5e-2}
+    g2 = {"params": probe.parameters(), "lr": 1e-3, "weight_decay": 1e-7}
+    opt = torch.optim.AdamW([g1, g2])
     
-        warmup_steps = len(train_loader)
-        total_steps = len(train_loader) * epochs
-        s1 = LinearLR(opt, start_factor=0.01, total_iters=warmup_steps)
-        s2 = CosineAnnealingLR(opt, T_max=total_steps - warmup_steps, eta_min=eta_min)
-        scheduler = SequentialLR(opt, schedulers=[s1, s2], milestones=[warmup_steps])
+    warmup_steps = len(train_loader)
+    total_steps = len(train_loader) * epochs
+    s1 = LinearLR(opt, start_factor=0.01, total_iters=warmup_steps)
+    s2 = CosineAnnealingLR(opt, T_max=total_steps - warmup_steps, eta_min=eta_min)
+    scheduler = SequentialLR(opt, schedulers=[s1, s2], milestones=[warmup_steps])
     
-        scaler = GradScaler("cuda")
+    scaler = GradScaler("cuda")
     
-        best_test_acc = 0
-        best_test_auroc = 0
-        print(f"Starting training for {epochs} epochs...")
-        # Training
-        for epoch in range(epochs):
-            net.train()
-            probe.train()
-            train_loss_accum = 0.0
-            loop = tqdm.tqdm(train_loader, desc=f"Epoch [{epoch+1}/{epochs}]", leave=False)
+    best_val_acc = 0
+    best_test_auroc = 0
+    print(f"Starting training for {epochs} epochs...")
+    # Training
+    for epoch in range(epochs):
+        net.train()
+        probe.train()
+        train_loss_accum = 0.0
+        loop = tqdm.tqdm(train_loader, desc=f"Epoch [{epoch+1}/{epochs}]", leave=False)
     
-            for vs, y in loop:
-                with autocast("cuda", dtype=torch.float16): # bfloat16
-                    vs = vs.to("cuda", non_blocking=True)
-                    y = y.to("cuda", non_blocking=True)
+        for vs, y in loop:
+            with autocast("cuda", dtype=torch.float16): # bfloat16
+                vs = vs.to("cuda", non_blocking=True)
+                y = y.to("cuda", non_blocking=True)
     
-                    emb, proj = net(vs)
-                    inv_loss = (proj.mean(0) - proj).square().mean()
-                    sigreg_loss = sigreg(proj)
-                    lejepa_loss = sigreg_loss * lamb + inv_loss * (1 - lamb)
+                emb, proj = net(vs)
+                inv_loss = (proj.mean(0) - proj).square().mean()
+                sigreg_loss = sigreg(proj)
+                lejepa_loss = sigreg_loss * lamb + inv_loss * (1 - lamb)
     
-                    y_rep = y.repeat_interleave(vs.size(1)).float()
-                    yhat = probe(emb.detach()).squeeze(-1)
-                    probe_loss = F.binary_cross_entropy_with_logits(yhat, y_rep)
+                y_rep = y.repeat_interleave(vs.size(1)).float()
+                yhat = probe(emb.detach()).squeeze(-1)
+                probe_loss = F.binary_cross_entropy_with_logits(yhat, y_rep)
     
-                    loss = lejepa_loss + probe_loss
+                loss = lejepa_loss + probe_loss
     
-                opt.zero_grad(set_to_none=True)
-                scaler.scale(loss).backward()
-                scaler.step(opt)
-                scaler.update()
-                scheduler.step()
+            opt.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
+            scheduler.step()
     
-                # Update progress bar metrics
-                train_loss_accum += loss.item()
-                loop.set_postfix(
-                    LeJEPA=f"{lejepa_loss.item():.4f}",
-                    Probe=f"{probe_loss.item():.4f}"
+            # Update progress bar metrics
+            train_loss_accum += loss.item()
+            loop.set_postfix(
+                LeJEPA=f"{lejepa_loss.item():.4f}",
+                Probe=f"{probe_loss.item():.4f}"
+            )
+    
+        # Evaluation
+        net.eval()
+        probe.eval()
+        correct = 0
+        total_samples = 0.0
+        val_loss_accum = 0.0
+        all_probs = []
+        all_targets = []
+        with torch.inference_mode():
+            for vs, y in val_loader:
+                vs = vs.to("cuda", non_blocking=True)
+                y = y.to("cuda", non_blocking=True)
+                with autocast("cuda", dtype=torch.float16):
+                    emb = net(vs)[0]
+                    logits = probe(emb).view(vs.size(0), vs.size(1))
+                    probs = torch.sigmoid(logits).mean(dim=1)
+                    val_loss = F.binary_cross_entropy_with_logits(
+                    logits.mean(dim=1), y.float()
                 )
+
+                preds = (probs >= 0.5).long()
+                correct += (preds == y.long()).sum().item()
+                total_samples += vs.size(0)
+                val_loss_accum += val_loss.item()
+
+                all_probs.append(probs.cpu())
+                all_targets.append(y.cpu())
+
+        y_probs = torch.cat(all_probs).numpy()
+        y_true = torch.cat(all_targets).numpy()
+
+        val_auroc = roc_auc_score(y_true, y_probs)
+
+        val_acc = correct / total_samples
+        if val_acc > best_val_acc:
+        #if test_auroc > best_test_auroc:
+            best_val_acc = val_acc
+            #best_test_auroc = test_auroc
+            save_LeJEPA(net, probe, opt, scheduler, scaler, epoch, val_acc, filename)
     
-            # Evaluation
-            net.eval()
-            probe.eval()
-            correct = 0
-            total_samples = 0.0
-            val_loss_accum = 0.0
-            all_probs = []
-            all_targets = []
-            with torch.inference_mode():
-                for vs, y in test_loader:
-                    vs = vs.to("cuda", non_blocking=True)
-                    y = y.to("cuda", non_blocking=True)
-                    with autocast("cuda", dtype=torch.float16):
-                        emb = net(vs)[0]
-                        logits = probe(emb).view(vs.size(0), vs.size(1))
-                        probs = torch.sigmoid(logits).mean(dim=1)
-                        val_loss = F.binary_cross_entropy_with_logits(
-                        logits.mean(dim=1), y.float()
-                    )
-
-                    preds = (probs >= 0.5).long()
-                    correct += (preds == y.long()).sum().item()
-                    total_samples += vs.size(0)
-                    val_loss_accum += val_loss.item()
-
-                    all_probs.append(probs.cpu())
-                    all_targets.append(y.cpu())
-
-            y_probs = torch.cat(all_probs).numpy()
-            y_true = torch.cat(all_targets).numpy()
-
-            test_auroc = roc_auc_score(y_true, y_probs)
-
-            test_acc = correct / total_samples
-            if test_acc > best_test_acc:
-            #if test_auroc > best_test_auroc:
-                best_test_acc = test_acc
-                #best_test_auroc = test_auroc
-                save_LeJEPA(net, probe, opt, scheduler, scaler, epoch, test_acc, filename)
-    
-            print(
-                f"Epoch [{epoch+1}/{epochs}] Completed | \
-    Avg Train Loss: {train_loss_accum/len(train_loader):.4f} | Test Acc: {test_acc*100:.2f}% | VAL AUROC: {test_auroc}")
+        print(
+            f"Epoch [{epoch+1}/{epochs}] Completed | \
+Avg Train Loss: {train_loss_accum/len(train_loader):.4f} | Val Acc: {val_acc*100:.2f}% | Val AUROC: {val_auroc}")
 
 def evaluate_LeJEPA(net, probe, test_loader, device, class_names, V=3, threshold=0.5):
     net.eval()
