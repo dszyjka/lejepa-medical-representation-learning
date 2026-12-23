@@ -359,7 +359,7 @@ def train_lejepa(train_paths, y_train, val_paths, y_val, test_paths, y_test, lin
         ))
         
 def train_pca(train_paths, y_train, val_paths, y_val, test_paths, y_test, linear_probe):    
-    fit_ds = PCADataset(train_paths, y_train, V=V, target_size=(64, 64), pca=None)
+    fit_ds = PCADataset(train_paths, y_train, target_size=(64, 64), pca=None)
     fit_loader = DataLoader(fit_ds, batch_size=len(fit_ds), shuffle=True, num_workers=4, drop_last=True)
     
     x_chunks = []
