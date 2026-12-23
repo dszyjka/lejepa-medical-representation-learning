@@ -350,11 +350,7 @@ def train_lejepa(train_paths, y_train, val_paths, y_val, test_paths, y_test, lin
             y_probs, y_pred, y_true
         ))
         
-def train_pca(train_paths, y_train, val_paths, y_val, test_paths, y_test, linear_probe):
-    device = torch.cuda.device('cuda' if torch.cuda.is_available() else 'cpu')
-    epochs = 300
-    n_components = 512
-    
+def train_pca(train_paths, y_train, val_paths, y_val, test_paths, y_test, linear_probe):    
     fit_ds = PCADataset(train_paths, y_train, V=V, target_size=(64, 64), pca=None)
     fit_loader = DataLoader(fit_ds, batch_size=len(fit_ds), shuffle=True, num_workers=4, drop_last=True)
     
@@ -367,13 +363,15 @@ def train_pca(train_paths, y_train, val_paths, y_val, test_paths, y_test, linear
     del x_chunks
     gc.collect()
         
+    n_components = 512
+
     pca = PCA(n_components=n_components, svd_solver='randomized')
     pca.fit(x_train)
 
     del x_train
     gc.collect()
 
-    print(f"Wyjaśniona wariancja ({n_components} składowych): {pca.explained_variance_ratio_.sum()*100:.2f}%")
+    print(f"Explained variance ({n_components} components): {pca.explained_variance_ratio_.sum()*100:.2f}%")
 
     train_ds = PCADataset(train_paths, y_train, target_size=(64, 64), pca=pca)
     val_ds   = PCADataset(val_paths,   y_val, target_size=(64, 64), pca=pca)
@@ -382,6 +380,13 @@ def train_pca(train_paths, y_train, val_paths, y_val, test_paths, y_test, linear
     train_loader = DataLoader(train_ds, 64, shuffle=True, pin_memory=True)
     val_loader = DataLoader(val_ds, 64, shuffle=False, pin_memory=True)
     test_loader = DataLoader(test_ds, 64, shuffle=False, pin_memory=True)
+    
+    device = torch.cuda.device('cuda' if torch.cuda.is_available() else 'cpu')
+    epochs = 300
+    
+    optimizer = torch.optim.AdamW(probe.parameters(), lr=2e-4, weight_decay=1e-2)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-6)
+    criterion = nn.BCEWithLogitsLoss()
     
     if linear_probe:
         probe = nn.Sequential(
@@ -398,10 +403,6 @@ def train_pca(train_paths, y_train, val_paths, y_val, test_paths, y_test, linear
         ).to(device)
 
     probe = PCAProbe(probe).to(device)
-
-    optimizer = torch.optim.AdamW(probe.parameters(), lr=2e-4, weight_decay=1e-2)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-6)
-    criterion = nn.BCEWithLogitsLoss()
 
     history, best_probe_weights, best_val_auroc = train_model(probe, epochs, train_loader, val_loader, criterion, optimizer, scheduler, device)
 
@@ -455,10 +456,10 @@ def main():
     for i in train_val_idx:
         train_val_patients.append(patient_ids[i])
     
-    test_scan_paths = []
+    test_paths = []
     y_test = []
     for i in test_idx:
-        test_scan_paths.append(scan_paths[i])
+        test_paths.append(scan_paths[i])
         y_test.append(scan_paths[i])
         
     sgkf_val = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=42)
@@ -475,8 +476,14 @@ def main():
     for i in val_idx:
         val_paths.append(train_val_paths[i])
         y_val.append(y_train_val[i])
+        
+    train_pca(train_paths, y_train, val_paths, y_val, test_paths, y_test, False)
+    train_lejepa(train_paths, y_train, val_paths, y_val, test_paths, y_test, False)
+    train_dino(train_paths, y_train, val_paths, y_val, test_paths, y_test, False)
     
+    train_pca(train_paths, y_train, val_paths, y_val, test_paths, y_test, True)
+    train_lejepa(train_paths, y_train, val_paths, y_val, test_paths, y_test, True)
+    train_dino(train_paths, y_train, val_paths, y_val, test_paths, y_test, True)
     
-
 if __name__ == '__main__':
     main()
