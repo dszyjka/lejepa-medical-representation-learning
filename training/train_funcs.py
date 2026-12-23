@@ -149,7 +149,8 @@ def train_model(
         criterion,
         optimizer, 
         scheduler,
-        device
+        device,
+        logging=None
 ):
     history = {
     "train_loss": [], "val_loss": [],
@@ -160,9 +161,18 @@ def train_model(
     best_auroc = 0.0
     best_val_loss = np.inf
     best_probe_weights = None
+    logs = ''
 
-    print(f"{'Ep':>3} | {'TrLoss':>7} | {'VaLoss':>7} | {'AUROC':>6} | {'PR-AUC':>6} | {'F1':>6} | {'Sens':>6} | {'Spec':>6} | {'GradNorm':>6}")
-    print("-" * 82)
+    table = f"{'Ep':>3} | {'TrLoss':>7} | {'VaLoss':>7} | {'AUROC':>6} | \
+{'PR-AUC':>6} | {'F1':>6} | {'Sens':>6} | {'Spec':>6} | {'GradNorm':>6}"
+    lines = "-" * 82
+
+    print(table)
+    print(lines)
+    
+    if logging is not None:
+        logs += table + '\n'
+        logs += lines + '\n'
 
     for epoch in range(1, epochs + 1):
         train_loss, avg_grad_norm = train_one_epoch(
@@ -190,12 +200,19 @@ def train_model(
                 }
             marker = " *"
 
-        print(
-            f"{epoch:>3} | {train_loss:>7.4f} | {val_loss:>7.4f} | "
-            f"{metrics['auroc']:>6.4f} | {metrics['pr_auc']:>6.4f} | "
-            f"{metrics['f1']:>6.4f} | {metrics['sens']:>6.4f} | {metrics['spec']:>6.4f} | "
-            f"{avg_grad_norm:>6.4f}{marker}"
-        )
+        epoch_results = f"{epoch:>3} | {train_loss:>7.4f} | {val_loss:>7.4f} | \
+{metrics['auroc']:>6.4f} | {metrics['pr_auc']:>6.4f} | \
+{metrics['f1']:>6.4f} | {metrics['sens']:>6.4f} | {metrics['spec']:>6.4f} | \
+{avg_grad_norm:>6.4f}{marker}"
+
+        print(epoch_results)
+        
+        if logging is not None:
+            logs += epoch_results + '\n'
+            
+    if logging is not None:
+        with open(logging['filename'], 'w', encoding='utf-8') as file:
+            file.write(logs)
 
     return history, best_probe_weights, best_auroc
 
@@ -212,7 +229,7 @@ def save_LeJEPA(net, probe, opt, scheduler, scaler, epoch, test_acc, filename):
 
     torch.save(model_state, filename)
 
-def train_LeJEPA(net, sigreg, probe, train_loader, val_loader, epochs, lr, eta_min, lamb, filename):
+def train_LeJEPA(net, sigreg, probe, train_loader, val_loader, epochs, lr, eta_min, lamb, filename, logging=None):
     # Optimizer and scheduler
     g1 = {"params": net.parameters(), "lr": lr, "weight_decay": 5e-2}
     g2 = {"params": probe.parameters(), "lr": 1e-3, "weight_decay": 1e-7}
@@ -225,7 +242,8 @@ def train_LeJEPA(net, sigreg, probe, train_loader, val_loader, epochs, lr, eta_m
     scheduler = SequentialLR(opt, schedulers=[s1, s2], milestones=[warmup_steps])
     
     scaler = GradScaler("cuda")
-    
+ 
+    logs = ''
     best_val_acc = 0
     best_test_auroc = 0
     print(f"Starting training for {epochs} epochs...")
@@ -264,6 +282,9 @@ def train_LeJEPA(net, sigreg, probe, train_loader, val_loader, epochs, lr, eta_m
                 LeJEPA=f"{lejepa_loss.item():.4f}",
                 Probe=f"{probe_loss.item():.4f}"
             )
+            
+            if logging is not None:
+                logs += '\n' + str(loop)
     
         # Evaluation
         net.eval()
@@ -305,9 +326,17 @@ def train_LeJEPA(net, sigreg, probe, train_loader, val_loader, epochs, lr, eta_m
             #best_test_auroc = test_auroc
             save_LeJEPA(net, probe, opt, scheduler, scaler, epoch, val_acc, filename)
     
-        print(
-            f"Epoch [{epoch+1}/{epochs}] Completed | \
-Avg Train Loss: {train_loss_accum/len(train_loader):.4f} | Val Acc: {val_acc*100:.2f}% | Val AUROC: {val_auroc}")
+        epoch_results = f"Epoch [{epoch+1}/{epochs}] Completed | \
+Avg Train Loss: {train_loss_accum/len(train_loader):.4f} \
+| Val Acc: {val_acc*100:.2f}% | Val AUROC: {val_auroc}"
+
+        print(epoch_results)
+        if logging is not None:
+            logs += '\n' + epoch_results
+    
+    if logging is not None:
+        with open(logging['filename'], 'w', encoding='utf-8') as file:
+            file.write(logs)
 
 def evaluate_LeJEPA(net, probe, test_loader, device, class_names, V=3, threshold=0.5):
     net.eval()

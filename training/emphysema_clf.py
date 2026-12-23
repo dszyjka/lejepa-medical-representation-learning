@@ -311,6 +311,13 @@ def train_lejepa(train_paths, y_train, val_paths, y_val, test_paths, y_test, lin
                         nn.Linear(64, 1)
         ).to(device)
     sigreg = SIGReg().to(device)
+    
+    logging = dict()
+    
+    if linear_probe:
+        logging['filename'] = 'output/emphysema/logs/lejepa_with_linear_probe.txt'
+    else:
+        logging['filename'] = 'output/emphysema/logs/lejepa_with_non_linear_probe.txt'
 
     train_LeJEPA(
         net,
@@ -322,7 +329,8 @@ def train_lejepa(train_paths, y_train, val_paths, y_val, test_paths, y_test, lin
         2e-3,
         1e-3,
         0.02,
-        "output/emphysema/weights/LeJEPA_emphysema_wieghts.pth"
+        "output/emphysema/weights/LeJEPA_emphysema_wieghts.pth",
+        logging=logging
     )
     
     checkpoint = torch.load(

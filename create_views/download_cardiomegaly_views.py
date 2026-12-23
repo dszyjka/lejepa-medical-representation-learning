@@ -6,6 +6,7 @@ import numpy as np
 from pathlib import Path
 import SimpleITK as sitk
 import pandas as pd
+import gc
 from ctrate_downloader import run_download
 
 
@@ -37,6 +38,7 @@ def prepare_cardiomegaly_views(seg_path, img, filename, meta_idx):
     ]
     
     del seg
+    gc.collect()
     
     row = meta_idx.loc[filename]
     slope, intercept = float(row.RescaleSlope), float(row.RescaleIntercept)

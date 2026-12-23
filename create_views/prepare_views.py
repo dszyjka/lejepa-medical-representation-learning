@@ -3,6 +3,7 @@ import numpy as np
 import SimpleITK as sitk
 from tqdm import tqdm
 import pandas as pd
+import gc
 
 OUT_DIR = Path('/DATA512/ct-rate/cardiomegaly-views')
 OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -43,6 +44,7 @@ for el in tqdm(list(seg_path.rglob('*.nii.gz'))):
     ]
 
     del seg
+    gc.collect()
 
     img_path = f'/DATA512/ct-rate/dataset/train/{patient_id}/{sub}/{name}'
     img = sitk.GetArrayFromImage(sitk.ReadImage(img_path))
@@ -52,5 +54,6 @@ for el in tqdm(list(seg_path.rglob('*.nii.gz'))):
     slices_hu = (img[z_idx] * slope + intercept).astype(np.float16)
 
     del img
+    gc.collect()
 
     np.save(out_file, slices_hu)

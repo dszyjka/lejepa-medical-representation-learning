@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import threading
 from tqdm import tqdm
 import os
+import gc
 
 def get_from_hf(name, hf_token, directory_name, repo_id):
     folder1 = name.split('_')[0]
@@ -75,9 +76,10 @@ def process_scan(scan, hf_token, file_lock, prepare_views_func):
         status = "error"
 
     finally:
-        del img
         delete_file(paths[0])
         delete_file(paths[1])
+        del img
+        gc.collect()
 
     return scan, status
 

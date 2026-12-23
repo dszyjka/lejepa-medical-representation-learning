@@ -2,12 +2,13 @@ import os
 os.environ["HF_HUB_DISABLE_XET"] = "1"
 print(f'xet: {os.environ.get("HF_HUB_DISABLE_XET")}')
 
+import gc
 import numpy as np
-import SimpleITK as sitk
-from ctrate_downloader import run_download
-from pathlib import Path
 import pandas as pd
+import SimpleITK as sitk
+from pathlib import Path
 from scipy.ndimage import map_coordinates
+from ctrate_downloader import run_download
 from scipy.spatial.transform import Rotation
 
 OUT_DIR = Path('/DATA512/ct-rate/emphysema-views')
@@ -87,6 +88,7 @@ def prepare_emphysema_views(seg_path, volume, filename, meta_idx):
     lung_mask = (seg > 9) & (seg < 15)
     
     del seg
+    gc.collect()
 
     z_indices = np.flatnonzero(lung_mask.any(axis=(1, 2)))
     if len(z_indices) == 0:
@@ -108,6 +110,7 @@ def prepare_emphysema_views(seg_path, volume, filename, meta_idx):
     center_vox = np.array([z, ys[idx], xs[idx]])
     
     del lung_mask
+    gc.collect()
     
     row = meta_idx.loc[filename]
     slope, intercept = float(row.RescaleSlope), float(row.RescaleIntercept)
