@@ -111,7 +111,7 @@ class DinoDataset(Dataset):
         else:
             self.transform = None
 
-    def process_slices_for_dino(self, window_hwc, target_size=(518, 518)):
+    def process_slices_for_dino(self, window_hwc, target_size=(224, 224)):
         tensor = torch.from_numpy(window_hwc).permute(2, 0, 1).unsqueeze(0)
         tensor = F.interpolate(tensor,
                             target_size,
@@ -214,6 +214,17 @@ class PCADataset(Dataset):
     def __len__(self) -> int:
         return len(self.scan_paths)
     
+class PCAProbe(nn.Module):
+    def __init__(self, probe):
+        super().__init__()
+        self.probe = probe
+
+    def forward(self, x):
+        if x.ndim == 3:
+            x = x.mean(dim=1)
+        return self.probe(x).squeeze(-1)
+
+    
 def train_dino(train_paths, y_train, val_paths, y_val, test_paths, y_test, linear_probe):
     train_dataset = DinoDataset(train_paths, y_train, transform=True)
     train_loader = DataLoader(train_dataset, batch_size=128, shuffle=True, pin_memory=True)
@@ -248,7 +259,7 @@ def train_dino(train_paths, y_train, val_paths, y_val, test_paths, y_test, linea
     if best_probe_weights is not None:
         model.probe.load_state_dict(best_probe_weights)
         
-        all_labels, all_probes = evaluate_test_set(model, test_loader, device, threshold=0.5)
+        all_labels, all_probs = evaluate_test_set(model, test_loader, device, threshold=0.5)
         
     with open('output/emphysema/results/DINOv2.pkl', 'wb') as file:
         file.write((
@@ -256,7 +267,7 @@ def train_dino(train_paths, y_train, val_paths, y_val, test_paths, y_test, linea
             best_probe_weights,
             best_val_auroc,
             all_labels,
-            all_probes
+            all_probs
         ))
         
 def train_lejepa(train_paths, y_train, val_paths, y_val, test_paths, y_test, linear_probe):
@@ -311,11 +322,11 @@ def train_lejepa(train_paths, y_train, val_paths, y_val, test_paths, y_test, lin
         2e-3,
         1e-3,
         0.02,
-        "output/emphysema/results/LeJEPA_emphysema_wieghts.pth"
+        "output/emphysema/weights/LeJEPA_emphysema_wieghts.pth"
     )
     
     checkpoint = torch.load(
-        "output/emphysema/results/LeJEPA_emphysema_weights.pth",
+        "output/emphysema/weights/LeJEPA_emphysema_weights.pth",
         map_location=device,
         weights_only=True)
 
@@ -334,9 +345,84 @@ def train_lejepa(train_paths, y_train, val_paths, y_val, test_paths, y_test, lin
         threshold=0.5
     )
     
-    with open("output/emphysema/results/LeJEPA_emphysema.pkl",'wb') as file:
+    with open("output/emphysema/results/LeJEPA_emphysema.pkl", 'wb') as file:
         file.write((
             y_probs, y_pred, y_true
+        ))
+        
+def train_pca(train_paths, y_train, val_paths, y_val, test_paths, y_test, linear_probe):
+    device = torch.cuda.device('cuda' if torch.cuda.is_available() else 'cpu')
+    epochs = 300
+    n_components = 512
+    
+    fit_ds = PCADataset(train_paths, y_train, V=V, target_size=(64, 64), pca=None)
+    fit_loader = DataLoader(fit_ds, batch_size=len(fit_ds), shuffle=True, num_workers=4, drop_last=True)
+    
+    x_chunks = []
+    for flat_views in fit_loader:
+        x_chunks.append(flat_views.view(-1, flat_views.size(-1)).numpy())
+    
+    x_train = np.concatenate(x_chunks, axis=0)
+    
+    del x_chunks
+    gc.collect()
+        
+    pca = PCA(n_components=n_components, svd_solver='randomized')
+    pca.fit(x_train)
+
+    del x_train
+    gc.collect()
+
+    print(f"Wyjaśniona wariancja ({n_components} składowych): {pca.explained_variance_ratio_.sum()*100:.2f}%")
+
+    train_ds = PCADataset(train_paths, y_train, target_size=(64, 64), pca=pca)
+    val_ds   = PCADataset(val_paths,   y_val, target_size=(64, 64), pca=pca)
+    test_ds  = PCADataset(test_paths,  y_test, target_size=(64, 64), pca=pca)
+
+    train_loader = DataLoader(train_ds, 64, shuffle=True, pin_memory=True)
+    val_loader = DataLoader(val_ds, 64, shuffle=False, pin_memory=True)
+    test_loader = DataLoader(test_ds, 64, shuffle=False, pin_memory=True)
+    
+    if linear_probe:
+        probe = nn.Sequential(
+            nn.LayerNorm(512),
+            nn.Linear(512, 1)
+        ).to(device)
+    else:
+        probe = nn.Sequential(
+            nn.LayerNorm(512),
+            nn.Linear(512, 64),
+            nn.GELU(),
+            nn.Dropout(0.5),
+            nn.Linear(64, 1)
+        ).to(device)
+
+    probe = PCAProbe(probe).to(device)
+
+    optimizer = torch.optim.AdamW(probe.parameters(), lr=2e-4, weight_decay=1e-2)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-6)
+    criterion = nn.BCEWithLogitsLoss()
+
+    history, best_probe_weights, best_val_auroc = train_model(probe, epochs, train_loader, val_loader, criterion, optimizer, scheduler, device)
+
+    if best_probe_weights is not None:
+        probe.probe.load_state_dict(best_probe_weights)
+        
+    test_labels, test_probs = evaluate_test_set(
+        probe,
+        test_loader,
+        device,
+        threshold=0.5,
+        class_names=("Healthy", "Cardiomegaly"),
+    )
+    
+    with open('output/emphysema/results/PCA.pkl', 'wb') as file:
+        file.write((
+            history,
+            best_probe_weights,
+            best_val_auroc,
+            test_labels,
+            test_probs
         ))
 
 def main():
