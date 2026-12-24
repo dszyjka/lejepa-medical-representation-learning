@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, TensorDataset
 from pathlib import Path
 from torch import nn
 import albumentations as A
@@ -31,6 +31,17 @@ def clear_gpu():
 class DinoEmphysema(nn.Module):
     def __init__(self, model_name, use_patches=True, linear_probe=True):
         super().__init__()
+        self.register_buffer(
+            "imagenet_mean",
+            torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1),
+            persistent=False,
+        )
+        self.register_buffer(
+            "imagenet_std",
+            torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1),
+            persistent=False,
+        )
+
         self.backbone = torch.hub.load('facebookresearch/dinov2', model_name)
         for p in self.backbone.parameters():
             p.requires_grad = False
@@ -61,6 +72,9 @@ class DinoEmphysema(nn.Module):
         return self
     
     def forward(self, x: torch.Tensor):
+        B, V, _, H, W = x.shape
+        x = x.reshape(B * V, 1, H, W).expand(-1, 3, -1, -1)
+        x = (x - self.imagenet_mean) / self.imagenet_std
         amp_dtype = torch.bfloat16 if \
             (x.is_cuda and torch.cuda.is_bf16_supported()) \
             else torch.float32
@@ -79,19 +93,10 @@ class DinoEmphysema(nn.Module):
             else:
                 outputs = cls_token
                 
+        outputs = outputs.view(B, V, -1).mean(dim=1)
         return self.probe(outputs).squeeze(-1)
         
 class DinoDataset(Dataset):
-    imagenet_mean = torch.tensor(
-        [0.485, 0.456, 0.406],
-        dtype=torch.float32
-    ).view(3, 1, 1)
-    
-    imagenet_std = torch.tensor(
-        [0.229, 0.224, 0.225],
-        dtype=torch.float32
-    ).view(3, 1, 1)
-
     def __init__(self, scan_paths, labels, transform=False):
         super().__init__()
         self.scan_paths = scan_paths
@@ -115,18 +120,17 @@ class DinoDataset(Dataset):
         else:
             self.transform = None
 
-    def process_slices_for_dino(self, window_hwc, target_size=(224, 224)):
-        tensor = torch.from_numpy(window_hwc).unsqueeze(0)
+    def process_slices_for_dino(self, window_vhw, target_size=(224, 224)):
+        tensor = torch.from_numpy(window_vhw).unsqueeze(1)
         tensor = F.interpolate(
             tensor,
             target_size,
             mode="bilinear",
             align_corners=False,
             antialias=True
-        ).squeeze(0)
-
-        return (tensor - DinoDataset.imagenet_mean) / DinoDataset.imagenet_std
-
+        )
+        return tensor
+    
     def __getitem__(self, index):
         path = self.scan_paths[index]
         label = self.labels[index]
@@ -135,8 +139,9 @@ class DinoDataset(Dataset):
         windowed = window_ct(slices, -600, 1500).astype(np.float32)
         
         if self.transform:
-            windowed = self.transform(image=windowed)['image']
-            windowed = np.clip(windowed, 0.0, 1.0)
+            hwc = np.transpose(windowed, axes=(1, 2, 0))
+            hwc = self.transform(image=hwc)['image']
+            windowed = np.clip(np.transpose(hwc, axes=(2, 0, 1)), 0.0, 1.0)
             
         tensor = self.process_slices_for_dino(windowed, target_size=(224, 224))
         
@@ -177,17 +182,10 @@ class GoodViews(Dataset):
         return len(self.scan_paths)
     
 class PCADataset(Dataset):
-    def __init__(
-        self,
-        scan_paths,
-        labels,
-        target_size=(224, 224),
-        pca = None,
-    ):
+    def __init__(self, scan_paths, labels, target_size=(64, 64)):
         self.scan_paths = scan_paths
         self.labels = labels
         self.target_size = target_size
-        self.pca = pca
 
     def __getitem__(self, index: int):
         path = self.scan_paths[index]
@@ -210,11 +208,6 @@ class PCADataset(Dataset):
         views = (views - mean) / (std + 1e-6)
 
         flat_views = views.view(views.size(0), -1)
-
-        if self.pca is not None:
-            emb = self.pca.transform(flat_views.numpy()).astype(np.float32)
-            return torch.from_numpy(emb), label
-
         return flat_views, label
 
     def __len__(self) -> int:
@@ -229,6 +222,65 @@ class PCAProbe(nn.Module):
         if x.ndim == 3:
             x = x.mean(dim=1)
         return self.probe(x).squeeze(-1)
+    
+def transform_split_to_tensor_ds(paths, labels, pca, target_size=(64, 64)):
+    ds = PCADataset(paths, labels, target_size=target_size)
+    loader = DataLoader(ds, batch_size=64, shuffle=False, num_workers=4)
+
+    emb_chunks, y_chunks = [], []
+    for flat_views, y_batch in loader:
+        B, V, D = flat_views.shape
+        emb = pca.transform(flat_views.view(B * V, D).numpy()).astype(np.float32)
+        emb_chunks.append(torch.from_numpy(emb).view(B, V, -1))
+        y_chunks.append(y_batch)
+
+    return TensorDataset(torch.cat(emb_chunks, dim=0), torch.cat(y_chunks, dim=0))
+
+
+def prepare_pca_datasets(
+    train_paths,
+    y_train,
+    val_paths,
+    y_val,
+    test_paths,
+    y_test,
+    n_components=512,
+    target_size=(64, 64),
+):
+    fit_ds = PCADataset(train_paths, y_train, target_size=target_size)
+    fit_loader = DataLoader(fit_ds, batch_size=64, shuffle=False, num_workers=4)
+
+    x_chunks, y_chunks = [], []
+    V = None
+    for flat_views, y_batch in fit_loader:
+        B, V, D = flat_views.shape
+        x_chunks.append(flat_views.view(B * V, D).numpy())
+        y_chunks.append(y_batch)
+
+    x_train = np.concatenate(x_chunks, axis=0)
+    y_train_tensor = torch.cat(y_chunks, dim=0)
+    
+    del x_chunks, y_chunks
+    gc.collect()
+
+    pca = PCA(n_components=n_components, svd_solver="randomized", random_state=42)
+    emb_train = pca.fit_transform(x_train).astype(np.float32)
+    
+    del x_train
+    gc.collect()
+
+    print(
+        f"Explained variance ({n_components} components): "
+        f"{pca.explained_variance_ratio_.sum() * 100:.2f}%"
+    )
+
+    emb_train_tensor = torch.from_numpy(emb_train).view(-1, V, n_components)
+    train_ds = TensorDataset(emb_train_tensor, y_train_tensor)
+
+    val_ds = transform_split_to_tensor_ds(val_paths, y_val, pca, target_size)
+    test_ds = transform_split_to_tensor_ds(test_paths, y_test, pca, target_size)
+
+    return train_ds, val_ds, test_ds
 
 def train_dino(
     train_paths,
@@ -242,7 +294,9 @@ def train_dino(
     train_dataset = DinoDataset(train_paths, y_train, transform=True)
     train_loader = DataLoader(
         train_dataset,
-        batch_size=128,
+        num_workers=4,
+        persistent_workers=True,
+        batch_size=64,
         shuffle=True,
         pin_memory=True
     )
@@ -250,6 +304,8 @@ def train_dino(
     val_dataset = DinoDataset(val_paths, y_val)
     val_loader = DataLoader(
         val_dataset,
+        num_workers=4,
+        persistent_workers=True,
         batch_size=64,
         shuffle=False,
         pin_memory=True
@@ -285,6 +341,12 @@ def train_dino(
     )
     criterion = nn.BCEWithLogitsLoss()
     
+    logging = dict()
+    if linear_probe:
+        logging['filename'] = 'output/emphysema/logs/DINOv2_linear_probe.txt'
+    else:
+        logging['filename'] = 'output/emphysema/logs/DINOv2_mlp_probe.txt'
+    
     history, best_probe_weights, best_val_auroc = train_model(
         model,
         epochs,
@@ -294,13 +356,18 @@ def train_dino(
         optimizer,
         scheduler,
         device,
+        logging=logging
     )
 
     if best_probe_weights is not None:
         model.probe.load_state_dict(best_probe_weights)
         
     all_labels, all_probs = evaluate_test_set(
-        model, test_loader, device, threshold=0.5
+        model,
+        test_loader,
+        device,
+        class_names=('Healthy', 'Emphysema'),
+        draw_plt=False
     )
 
     if linear_probe:
@@ -332,7 +399,9 @@ def train_emphysema_with_lejepa(
     train_dataset = GoodViews(train_paths, y_train)
     train_loader = DataLoader(
         train_dataset,
-        batch_size=32,
+        num_workers=4,
+        persistent_workers=True,
+        batch_size=64,
         shuffle=True,
         pin_memory=True,
         drop_last=True)
@@ -340,14 +409,16 @@ def train_emphysema_with_lejepa(
     val_dataset = GoodViews(val_paths, y_val)
     val_loader = DataLoader(
         val_dataset,
-        batch_size=32,
+        num_workers=4,
+        persistent_workers=True,
+        batch_size=64,
         shuffle=False,
         pin_memory=True)
 
     test_dataset = GoodViews(test_paths, y_test)
     test_loader = DataLoader(
         test_dataset,
-        batch_size=32,
+        batch_size=64,
         shuffle=False,
         pin_memory=True)
     
@@ -391,7 +462,7 @@ def train_emphysema_with_lejepa(
         val_loader,
         epochs,
         2e-3,
-        1e-3,
+        1e-4,
         0.02,
         weights_filename,
         logging=logging
@@ -413,9 +484,8 @@ def train_emphysema_with_lejepa(
         probe,
         test_loader,
         device,
-        ('Healthy', 'Emphysema'),
-        V=5,
-        threshold=0.5
+        class_names=('Healthy', 'Emphysema'),
+        draw_plt=False
     )
 
     with open(f"output/emphysema/results/{results_filename}", 'wb') as file:
@@ -424,59 +494,17 @@ def train_emphysema_with_lejepa(
             file
         )
         
-def train_pca(
-    train_paths,
-    y_train,
-    val_paths,
-    y_val,
-    test_paths,
-    y_test,
-    linear_probe=False
-):
-    fit_ds = PCADataset(
-        train_paths,
-        y_train,
-        target_size=(64, 64),
-        pca=None
-    )
+def train_pca(train_ds, val_ds, test_ds, linear_probe=False):
+    clear_gpu()
     
-    fit_loader = DataLoader(
-        fit_ds,
-        batch_size=len(fit_ds),
-        shuffle=True,
-        num_workers=4
-    )
-    
-    x_chunks = []
-    for flat_views, _ in fit_loader:
-        x_chunks.append(flat_views.view(-1, flat_views.size(-1)).numpy())
-    
-    x_train = np.concatenate(x_chunks, axis=0)
-    
-    del x_chunks
-    gc.collect()
-        
-    n_components = 512
-
-    pca = PCA(n_components=n_components, svd_solver='randomized')
-    pca.fit(x_train)
-
-    del x_train
-    gc.collect()
-
-    print(f"Explained variance ({n_components} components): \
-{pca.explained_variance_ratio_.sum()*100:.2f}%")
-
-    train_ds = PCADataset(train_paths, y_train, target_size=(64, 64), pca=pca)
-    val_ds   = PCADataset(val_paths,   y_val, target_size=(64, 64), pca=pca)
-    test_ds  = PCADataset(test_paths,  y_test, target_size=(64, 64), pca=pca)
-
-    train_loader = DataLoader(train_ds, 64, shuffle=True, pin_memory=True)
-    val_loader = DataLoader(val_ds, 64, shuffle=False, pin_memory=True)
-    test_loader = DataLoader(test_ds, 64, shuffle=False, pin_memory=True)
+    train_loader = DataLoader(train_ds, batch_size=64, shuffle=True, pin_memory=True)
+    val_loader = DataLoader(val_ds, batch_size=64, shuffle=False, pin_memory=True)
+    test_loader = DataLoader(test_ds, batch_size=64, shuffle=False, pin_memory=True)
     
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     epochs = 300
+    
+    logging = dict()
     
     if linear_probe:
         probe = nn.Sequential(
@@ -484,6 +512,7 @@ def train_pca(
             nn.Linear(512, 1)
         ).to(device)
         filename = 'output/emphysema/results/PCA_linear_probe.pkl'
+        logging['filename'] = 'output/emphysema/logs/PCA_linear_probe.txt'
     else:
         probe = nn.Sequential(
             nn.LayerNorm(512),
@@ -493,6 +522,7 @@ def train_pca(
             nn.Linear(64, 1)
         ).to(device)
         filename = 'output/emphysema/results/PCA_mlp_probe.pkl'
+        logging['filename'] = 'output/emphysema/logs/PCA_mlp_probe.txt'
 
     probe = PCAProbe(probe).to(device)
 
@@ -512,7 +542,8 @@ def train_pca(
         criterion,
         optimizer,
         scheduler,
-        device
+        device,
+        logging=logging
     )
 
     if best_probe_weights is not None:
@@ -522,8 +553,8 @@ def train_pca(
         probe,
         test_loader,
         device,
-        threshold=0.5,
         class_names=("Healthy", "Emphysema"),
+        draw_plt=False
     )
     
     with open(filename, 'wb') as file:
@@ -597,10 +628,11 @@ def main():
         val_paths.append(train_val_paths[i])
         y_val.append(y_train_val[i])
         
-    train_pca(
+    pca_train_ds, pca_val_ds, pca_test_ds = prepare_pca_datasets(
         train_paths, y_train, val_paths, y_val, test_paths, y_test
     )
-    
+    train_pca(pca_train_ds, pca_val_ds, pca_test_ds)
+
     train_emphysema_with_lejepa(
         train_paths, y_train, val_paths, y_val, test_paths, y_test
     )
@@ -609,9 +641,8 @@ def main():
         train_paths, y_train, val_paths, y_val, test_paths, y_test
     )
     
-    train_pca(
-        train_paths, y_train, val_paths, y_val, test_paths, y_test, True
-    )
+    train_pca(pca_train_ds, pca_val_ds, pca_test_ds, True)
+    del pca_train_ds, pca_val_ds, pca_test_ds; gc.collect()
     
     train_emphysema_with_lejepa(
         train_paths, y_train, val_paths, y_val, test_paths, y_test, True

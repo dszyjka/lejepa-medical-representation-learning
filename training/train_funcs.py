@@ -1,14 +1,10 @@
 import numpy as np
-import pandas as pd
 import torch
-import copy
 import matplotlib.pyplot as plt
 import torch.nn.functional as F
 from torch.amp import GradScaler, autocast
 from torch.optim.lr_scheduler import LinearLR, CosineAnnealingLR, SequentialLR
-from torch import nn
 import tqdm
-from sklearn.model_selection import cross_val_score, StratifiedKFold
 from sklearn.metrics import (
     average_precision_score,
     classification_report,
@@ -97,7 +93,8 @@ def evaluate_test_set(
     loader,
     device,
     threshold: float = 0.5,
-    class_names: tuple[str, str] = ("Negatywna (0)", "Pozytywna (1)"),
+    class_names: tuple[str, str] = ("Negative (0)", "Positive (1)"),
+    draw_plt=True
 ) -> tuple[np.ndarray, np.ndarray]:
     model.eval()
     all_probs, all_labels = [], []
@@ -130,14 +127,15 @@ def evaluate_test_set(
             zero_division=0,
         )
     )
-
-    cm = confusion_matrix(all_labels, preds, labels=[0, 1])
-    fig, ax = plt.subplots(figsize=(5, 4))
-    disp = ConfusionMatrixDisplay(confusion_matrix=cm, display_labels=list(class_names))
-    disp.plot(ax=ax, cmap="Blues", values_format="d", colorbar=False)
-    ax.set_title(f"Macierz pomyłek (próg = {threshold:.2f})")
-    plt.tight_layout()
-    plt.show()
+    
+    if draw_plt:
+        cm = confusion_matrix(all_labels, preds, labels=[0, 1])
+        fig, ax = plt.subplots(figsize=(5, 4))
+        disp = ConfusionMatrixDisplay(confusion_matrix=cm, display_labels=list(class_names))
+        disp.plot(ax=ax, cmap="Blues", values_format="d", colorbar=False)
+        ax.set_title(f"Macierz pomyłek (próg = {threshold:.2f})")
+        plt.tight_layout()
+        plt.show()
 
     return all_labels, all_probs
 
@@ -254,7 +252,7 @@ def train_LeJEPA(
     s2 = CosineAnnealingLR(opt, T_max=total_steps - warmup_steps, eta_min=eta_min)
     scheduler = SequentialLR(opt, schedulers=[s1, s2], milestones=[warmup_steps])
     
-    scaler = GradScaler(device)
+    scaler = GradScaler(device.type, enabled=(device.type == 'cuda'))
  
     logs = ''
     best_val_acc = 0
@@ -268,7 +266,7 @@ def train_LeJEPA(
         loop = tqdm.tqdm(train_loader, desc=f"Epoch [{epoch+1}/{epochs}]", leave=False)
     
         for vs, y in loop:
-            with autocast("cuda", dtype=torch.float16): # bfloat16
+            with autocast(device.type, dtype=torch.float16): # bfloat16
                 vs = vs.to(device, non_blocking=True)
                 y = y.to(device, non_blocking=True)
     
@@ -309,9 +307,9 @@ def train_LeJEPA(
         all_targets = []
         with torch.inference_mode():
             for vs, y in val_loader:
-                vs = vs.to("cuda", non_blocking=True)
-                y = y.to("cuda", non_blocking=True)
-                with autocast("cuda", dtype=torch.float16):
+                vs = vs.to(device, non_blocking=True)
+                y = y.to(device, non_blocking=True)
+                with autocast(device.type, dtype=torch.float16):
                     emb = net(vs)[0]
                     logits = probe(emb).view(vs.size(0), vs.size(1))
                     probs = torch.sigmoid(logits).mean(dim=1)
@@ -351,7 +349,9 @@ Avg Train Loss: {train_loss_accum/len(train_loader):.4f} \
         with open(logging['filename'], 'w', encoding='utf-8') as file:
             file.write(logs)
 
-def evaluate_LeJEPA(net, probe, test_loader, device, class_names, V=3, threshold=0.5):
+def evaluate_LeJEPA(
+    net, probe, test_loader, device, class_names, threshold=0.5, draw_plt=True
+):
     net.eval()
     probe.eval()
 
@@ -363,9 +363,13 @@ def evaluate_LeJEPA(net, probe, test_loader, device, class_names, V=3, threshold
             vs = vs.to(device, non_blocking=True)
             batch_size = vs.size(0)
 
-            with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=(device.type == "cuda")):
+            with torch.autocast(
+                device_type=device.type,
+                dtype=torch.float16,
+                enabled=(device.type == "cuda")
+            ):
                 emb = net(vs)[0]
-                logits = probe(emb).view(batch_size, V)
+                logits = probe(emb).view(batch_size, vs.size(1))
                 probs = torch.sigmoid(logits).mean(dim=1)
 
             all_probs.append(probs.cpu())
@@ -379,12 +383,14 @@ def evaluate_LeJEPA(net, probe, test_loader, device, class_names, V=3, threshold
     auroc = roc_auc_score(y_true, y_probs)
     
     cm = confusion_matrix(y_true, y_pred, labels=[0, 1])
-    fig, ax = plt.subplots(figsize=(5, 4))
-    disp = ConfusionMatrixDisplay(confusion_matrix=cm, display_labels=list(class_names))
-    disp.plot(ax=ax, cmap="Blues", values_format="d", colorbar=False)
-    ax.set_title(f"Macierz pomyłek (próg = {threshold:.2f})")
-    plt.tight_layout()
-    plt.show()
+    
+    if draw_plt:
+        fig, ax = plt.subplots(figsize=(5, 4))
+        disp = ConfusionMatrixDisplay(confusion_matrix=cm, display_labels=list(class_names))
+        disp.plot(ax=ax, cmap="Blues", values_format="d", colorbar=False)
+        ax.set_title(f"Macierz pomyłek (próg = {threshold:.2f})")
+        plt.tight_layout()
+        plt.show()
 
     tn, fp, fn, tp = cm.ravel()
     sensitivity = tp / (tp + fn) if (tp + fn) > 0 else 0.0  # Czułość (Recall dla klasy 1)
@@ -392,7 +398,7 @@ def evaluate_LeJEPA(net, probe, test_loader, device, class_names, V=3, threshold
 
     print(f"Accuracy:    {acc * 100:.2f}%")
     print(f"AUROC:       {auroc:.4f}")
-    print(f"Sensitivity: {sensitivity * 100:.2f}% (wykrywalność kardiomegalii)")
-    print(f"Specificity: {specificity * 100:.2f}% (poprawnie wykluczeni zdrowi)")
+    print(f"Sensitivity: {sensitivity * 100:.2f}% (correctly detected disease)")
+    print(f"Specificity: {specificity * 100:.2f}% (correctly diagnosed as healthy)")
 
     return y_probs, y_pred, y_true
