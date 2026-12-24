@@ -6,32 +6,25 @@ from pathlib import Path
 from torch import nn
 import albumentations as A
 import torch.nn.functional as F
-from sklearn.model_selection import train_test_split, StratifiedGroupKFold
+from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.decomposition import PCA
-from sklearn.preprocessing import StandardScaler
 from PCA_LeJEPA_comparison_2D import ConvNextEncoder, SIGReg
 import gc
 import pickle
 from train_funcs import (
-    evaluate,
     evaluate_test_set,
-    compute_metrics,
-    train_one_epoch,
     train_model,
     train_LeJEPA,
     evaluate_LeJEPA
 )
 
-def window_ct(self, hu_slices, wl, ww):
+def window_ct(hu_slices, wl, ww):
     low = wl - (ww / 2)
     high = wl + (ww / 2)
     clipped = np.clip(hu_slices, low, high)
     return (clipped - low) / (high - low)
 
 def clear_gpu():
-    for var in  ["net", "probe", "opt", "scaler"]:
-        if var in globals():
-            del globals()[var]
     gc.collect()
     torch.cuda.empty_cache()
 
@@ -73,24 +66,31 @@ class DinoEmphysema(nn.Module):
             else torch.float32
         
         with torch.no_grad(), torch.amp.autocast(
-            device_type=x.device, dtype=amp_dtype, enabled=(
+            device_type=x.device.type, dtype=amp_dtype, enabled=(
                 amp_dtype == torch.bfloat16)
         ):
             feats = self.backbone.forward_features(x)
             cls_token = F.normalize(feats['x_norm_clstoken'].float(), p=2, dim=1)
             
             if self.use_patches:
-                patch_mean = feats['x_norm_patchtokens'].float().mean(dim=-1)
+                patch_mean = feats['x_norm_patchtokens'].float().mean(dim=1)
                 patch_mean = F.normalize(patch_mean, p=2, dim=-1)
                 outputs = torch.cat([cls_token, patch_mean], dim=-1)
             else:
                 outputs = cls_token
                 
-            return self.probe(outputs).squeeze(-1)
+        return self.probe(outputs).squeeze(-1)
         
 class DinoDataset(Dataset):
-    imagenet_mean = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(3, 1, 1)
-    imagenet_std = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(3, 1, 1)
+    imagenet_mean = torch.tensor(
+        [0.485, 0.456, 0.406],
+        dtype=torch.float32
+    ).view(3, 1, 1)
+    
+    imagenet_std = torch.tensor(
+        [0.229, 0.224, 0.225],
+        dtype=torch.float32
+    ).view(3, 1, 1)
 
     def __init__(self, scan_paths, labels, transform=False):
         super().__init__()
@@ -105,20 +105,25 @@ class DinoDataset(Dataset):
                     border_mode=0,
                     p=0.5,
                 ),
-                A.RandomBrightnessContrast(brightness_limit=0.1, contrast_limit=0.1, p=0.5),
+                A.RandomBrightnessContrast(
+                    brightness_limit=0.1,
+                    contrast_limit=0.1, 
+                    p=0.5
+                ),
                 A.GaussNoise(std_range=(0.01, 0.04), p=0.3),
             ])
         else:
             self.transform = None
 
     def process_slices_for_dino(self, window_hwc, target_size=(224, 224)):
-        tensor = torch.from_numpy(window_hwc).permute(2, 0, 1).unsqueeze(0)
-        tensor = F.interpolate(tensor,
-                            target_size,
-                            mode="bilinear",
-                            align_corners=False,
-                            antialias=True
-                            ).squeeze(0)
+        tensor = torch.from_numpy(window_hwc).unsqueeze(0)
+        tensor = F.interpolate(
+            tensor,
+            target_size,
+            mode="bilinear",
+            align_corners=False,
+            antialias=True
+        ).squeeze(0)
 
         return (tensor - DinoDataset.imagenet_mean) / DinoDataset.imagenet_std
 
@@ -154,12 +159,13 @@ class GoodViews(Dataset):
         windowed = window_ct(slices, -600, 1500).astype(np.float32)
 
         views = torch.from_numpy(windowed).unsqueeze(1)
-        views = F.interpolate(views,
-                                self.target_size,
-                                mode="bilinear",
-                                align_corners=False,
-                                antialias=True
-                                )
+        views = F.interpolate(
+            views,
+            self.target_size,
+            mode="bilinear",
+            align_corners=False,
+            antialias=True
+        )
 
         mean = views.mean(dim=(1,2,3), keepdim=True)
         std = views.std(dim=(1,2,3), keepdim=True)
@@ -188,7 +194,7 @@ class PCADataset(Dataset):
         label = int(self.labels[index])
 
         views = np.load(path).astype(np.float32)
-        windowed = window_ct(views, wl=40, ww=400).astype(np.float32)
+        windowed = window_ct(views, wl=-600, ww=1500).astype(np.float32)
 
         views = torch.from_numpy(windowed).unsqueeze(1)
         views = F.interpolate(
@@ -224,25 +230,59 @@ class PCAProbe(nn.Module):
             x = x.mean(dim=1)
         return self.probe(x).squeeze(-1)
 
-    
-def train_dino(train_paths, y_train, val_paths, y_val, test_paths, y_test, linear_probe):
+def train_dino(
+    train_paths,
+    y_train,
+    val_paths,
+    y_val,
+    test_paths,
+    y_test,
+    linear_probe=False
+):
     train_dataset = DinoDataset(train_paths, y_train, transform=True)
-    train_loader = DataLoader(train_dataset, batch_size=128, shuffle=True, pin_memory=True)
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=128,
+        shuffle=True,
+        pin_memory=True
+    )
 
     val_dataset = DinoDataset(val_paths, y_val)
-    val_loader = DataLoader(val_dataset, batch_size=64, shuffle=False, pin_memory=True)
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=64,
+        shuffle=False,
+        pin_memory=True
+    )
 
     test_dataset = DinoDataset(test_paths, y_test)
-    test_loader = DataLoader(test_dataset, batch_size=64, shuffle=False, pin_memory=True)
+    test_loader = DataLoader(
+        test_dataset,
+        batch_size=64,
+        shuffle=False,
+        pin_memory=True
+    )
     
     clear_gpu()
     
-    device = torch.cuda.device('cuda' if torch.cuda.is_available() else 'cpu')
-    model = DinoEmphysema('dinov2_vitb14_reg', linear_probe=linear_probe, use_patches=True).to(device)
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    model = DinoEmphysema(
+        'dinov2_vitb14_reg',
+        linear_probe=linear_probe,
+        use_patches=True
+    ).to(device)
 
     epochs = 300
-    optimizer = torch.optim.AdamW(model.probe.parameters(), lr=2e-4, weight_decay=1e-2)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-6)
+    optimizer = torch.optim.AdamW(
+        model.probe.parameters(),
+        lr=2e-4,
+        weight_decay=1e-2
+    )
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer,
+        T_max=epochs,
+        eta_min=1e-6
+    )
     criterion = nn.BCEWithLogitsLoss()
     
     history, best_probe_weights, best_val_auroc = train_model(
@@ -259,65 +299,89 @@ def train_dino(train_paths, y_train, val_paths, y_val, test_paths, y_test, linea
     if best_probe_weights is not None:
         model.probe.load_state_dict(best_probe_weights)
         
-        all_labels, all_probs = evaluate_test_set(model, test_loader, device, threshold=0.5)
+    all_labels, all_probs = evaluate_test_set(
+        model, test_loader, device, threshold=0.5
+    )
+
+    if linear_probe:
+        filename = 'output/emphysema/results/DINOv2_linear_probe.pkl'
+    else:
+        filename = 'output/emphysema/results/DINOv2_mlp_probe.pkl'
+
+    with open(filename, 'wb') as file:
+        pickle.dump(
+            (
+                history,
+                best_probe_weights,
+                best_val_auroc,
+                all_labels,
+                all_probs
+            ),
+            file
+        )
         
-    with open('output/emphysema/results/DINOv2.pkl', 'wb') as file:
-        file.write((
-            history,
-            best_probe_weights,
-            best_val_auroc,
-            all_labels,
-            all_probs
-        ))
-        
-def train_lejepa(train_paths, y_train, val_paths, y_val, test_paths, y_test, linear_probe):
+def train_emphysema_with_lejepa(
+    train_paths,
+    y_train,
+    val_paths,
+    y_val,
+    test_paths,
+    y_test,
+    linear_probe=False
+):
     train_dataset = GoodViews(train_paths, y_train)
-    train_loader = DataLoader(train_dataset,
-                                    batch_size=32,
-                                    shuffle=True,
-                                    pin_memory=True,
-                                    drop_last=True)
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=32,
+        shuffle=True,
+        pin_memory=True,
+        drop_last=True)
 
     val_dataset = GoodViews(val_paths, y_val)
-    val_loader = DataLoader(val_dataset,
-                                   batch_size=32,
-                                   shuffle=False,
-                                   pin_memory=True,
-                                   drop_last=True)
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=32,
+        shuffle=False,
+        pin_memory=True)
 
     test_dataset = GoodViews(test_paths, y_test)
-    test_loader = DataLoader(test_dataset,
-                                    batch_size=32,
-                                    shuffle=False,
-                                    pin_memory=True,
-                                    drop_last=True)
+    test_loader = DataLoader(
+        test_dataset,
+        batch_size=32,
+        shuffle=False,
+        pin_memory=True)
     
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     clear_gpu()
     epochs = 500
     
     net = ConvNextEncoder(proj_dim=16, in_chans=1).to(device)
+    sigreg = SIGReg().to(device)
+    
     if linear_probe:
         probe = nn.Sequential(
             nn.LayerNorm(512),
             nn.Linear(512, 1)
-        ).to('cuda')
+        ).to(device)
     else:
         probe = nn.Sequential(
-                        nn.LayerNorm(512),
-                        nn.Linear(512, 64),
-                        nn.GELU(),
-                        nn.Dropout(0.5),
-                        nn.Linear(64, 1)
+            nn.LayerNorm(512),
+            nn.Linear(512, 64),
+            nn.GELU(),
+            nn.Dropout(0.5),
+            nn.Linear(64, 1)
         ).to(device)
-    sigreg = SIGReg().to(device)
     
     logging = dict()
     
     if linear_probe:
-        logging['filename'] = 'output/emphysema/logs/lejepa_with_linear_probe.txt'
+        logging['filename'] = 'output/emphysema/logs/lejepa_linear_probe.txt'
+        weights_filename = "output/emphysema/weights/LeJEPA_linear_probe.pth"
+        results_filename = 'LeJEPA_linear_probe.pkl'
     else:
-        logging['filename'] = 'output/emphysema/logs/lejepa_with_non_linear_probe.txt'
+        logging['filename'] = 'output/emphysema/logs/lejepa_mlp_probe.txt'
+        weights_filename = "output/emphysema/weights/LeJEPA_mlp_probe.pth"
+        results_filename = 'LeJEPA_mlp_probe.pkl'
 
     train_LeJEPA(
         net,
@@ -329,12 +393,12 @@ def train_lejepa(train_paths, y_train, val_paths, y_val, test_paths, y_test, lin
         2e-3,
         1e-3,
         0.02,
-        "output/emphysema/weights/LeJEPA_emphysema_wieghts.pth",
+        weights_filename,
         logging=logging
     )
     
     checkpoint = torch.load(
-        "output/emphysema/weights/LeJEPA_emphysema_weights.pth",
+        weights_filename,
         map_location=device,
         weights_only=True)
 
@@ -344,7 +408,8 @@ def train_lejepa(train_paths, y_train, val_paths, y_val, test_paths, y_test, lin
     net.eval()
     probe.eval()
     
-    y_probs, y_pred, y_true = evaluate_LeJEPA(net,
+    y_probs, y_pred, y_true = evaluate_LeJEPA(
+        net,
         probe,
         test_loader,
         device,
@@ -352,18 +417,38 @@ def train_lejepa(train_paths, y_train, val_paths, y_val, test_paths, y_test, lin
         V=5,
         threshold=0.5
     )
-    
-    with open("output/emphysema/results/LeJEPA_emphysema.pkl", 'wb') as file:
-        file.write((
-            y_probs, y_pred, y_true
-        ))
+
+    with open(f"output/emphysema/results/{results_filename}", 'wb') as file:
+        pickle.dump(
+            (y_probs, y_pred, y_true),
+            file
+        )
         
-def train_pca(train_paths, y_train, val_paths, y_val, test_paths, y_test, linear_probe):    
-    fit_ds = PCADataset(train_paths, y_train, target_size=(64, 64), pca=None)
-    fit_loader = DataLoader(fit_ds, batch_size=len(fit_ds), shuffle=True, num_workers=4, drop_last=True)
+def train_pca(
+    train_paths,
+    y_train,
+    val_paths,
+    y_val,
+    test_paths,
+    y_test,
+    linear_probe=False
+):
+    fit_ds = PCADataset(
+        train_paths,
+        y_train,
+        target_size=(64, 64),
+        pca=None
+    )
+    
+    fit_loader = DataLoader(
+        fit_ds,
+        batch_size=len(fit_ds),
+        shuffle=True,
+        num_workers=4
+    )
     
     x_chunks = []
-    for flat_views in fit_loader:
+    for flat_views, _ in fit_loader:
         x_chunks.append(flat_views.view(-1, flat_views.size(-1)).numpy())
     
     x_train = np.concatenate(x_chunks, axis=0)
@@ -379,7 +464,8 @@ def train_pca(train_paths, y_train, val_paths, y_val, test_paths, y_test, linear
     del x_train
     gc.collect()
 
-    print(f"Explained variance ({n_components} components): {pca.explained_variance_ratio_.sum()*100:.2f}%")
+    print(f"Explained variance ({n_components} components): \
+{pca.explained_variance_ratio_.sum()*100:.2f}%")
 
     train_ds = PCADataset(train_paths, y_train, target_size=(64, 64), pca=pca)
     val_ds   = PCADataset(val_paths,   y_val, target_size=(64, 64), pca=pca)
@@ -389,18 +475,15 @@ def train_pca(train_paths, y_train, val_paths, y_val, test_paths, y_test, linear
     val_loader = DataLoader(val_ds, 64, shuffle=False, pin_memory=True)
     test_loader = DataLoader(test_ds, 64, shuffle=False, pin_memory=True)
     
-    device = torch.cuda.device('cuda' if torch.cuda.is_available() else 'cpu')
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     epochs = 300
-    
-    optimizer = torch.optim.AdamW(probe.parameters(), lr=2e-4, weight_decay=1e-2)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-6)
-    criterion = nn.BCEWithLogitsLoss()
     
     if linear_probe:
         probe = nn.Sequential(
             nn.LayerNorm(512),
             nn.Linear(512, 1)
         ).to(device)
+        filename = 'output/emphysema/results/PCA_linear_probe.pkl'
     else:
         probe = nn.Sequential(
             nn.LayerNorm(512),
@@ -409,10 +492,28 @@ def train_pca(train_paths, y_train, val_paths, y_val, test_paths, y_test, linear
             nn.Dropout(0.5),
             nn.Linear(64, 1)
         ).to(device)
+        filename = 'output/emphysema/results/PCA_mlp_probe.pkl'
 
     probe = PCAProbe(probe).to(device)
 
-    history, best_probe_weights, best_val_auroc = train_model(probe, epochs, train_loader, val_loader, criterion, optimizer, scheduler, device)
+    optimizer = torch.optim.AdamW(
+        probe.parameters(), lr=2e-4, weight_decay=1e-2
+    )
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=epochs, eta_min=1e-6
+    )
+    criterion = nn.BCEWithLogitsLoss()
+
+    history, best_probe_weights, best_val_auroc = train_model(
+        probe,
+        epochs,
+        train_loader,
+        val_loader,
+        criterion,
+        optimizer,
+        scheduler,
+        device
+    )
 
     if best_probe_weights is not None:
         probe.probe.load_state_dict(best_probe_weights)
@@ -422,19 +523,28 @@ def train_pca(train_paths, y_train, val_paths, y_val, test_paths, y_test, linear
         test_loader,
         device,
         threshold=0.5,
-        class_names=("Healthy", "Cardiomegaly"),
+        class_names=("Healthy", "Emphysema"),
     )
     
-    with open('output/emphysema/results/PCA.pkl', 'wb') as file:
-        file.write((
-            history,
-            best_probe_weights,
-            best_val_auroc,
-            test_labels,
-            test_probs
-        ))
+    with open(filename, 'wb') as file:
+        pickle.dump(
+            (
+                history,
+                best_probe_weights,
+                best_val_auroc,
+                test_labels,
+                test_probs
+            ),
+            file
+        )
+        
+def create_file_paths():
+    Path('output/emphysema/results/').mkdir(parents=True, exist_ok=True)
+    Path('output/emphysema/weights/').mkdir(parents=True, exist_ok=True)
+    Path('output/emphysema/logs/').mkdir(parents=True, exist_ok=True)
 
 def main():
+    create_file_paths()
     labels = pd.read_csv('/DATA512/ct-rate/train_predicted_labels.csv')
 
     scans_path = Path('/DATA512/ct-rate/emphysema-views')
@@ -458,7 +568,7 @@ def main():
     y_train_val = []
     for i in train_val_idx:
         train_val_paths.append(scan_paths[i])
-        y_train_val.append(scan_paths[i])
+        y_train_val.append(y[i])
         
     train_val_patients = []
     for i in train_val_idx:
@@ -468,10 +578,12 @@ def main():
     y_test = []
     for i in test_idx:
         test_paths.append(scan_paths[i])
-        y_test.append(scan_paths[i])
+        y_test.append(y[i])
         
     sgkf_val = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=42)
-    train_idx, val_idx = next(sgkf_val.split(train_val_paths, y_train_val, train_val_patients))
+    train_idx, val_idx = next(
+        sgkf_val.split(train_val_paths, y_train_val, train_val_patients)
+    )
     
     train_paths = []
     y_train = []
@@ -485,13 +597,29 @@ def main():
         val_paths.append(train_val_paths[i])
         y_val.append(y_train_val[i])
         
-    train_pca(train_paths, y_train, val_paths, y_val, test_paths, y_test, False)
-    train_lejepa(train_paths, y_train, val_paths, y_val, test_paths, y_test, False)
-    train_dino(train_paths, y_train, val_paths, y_val, test_paths, y_test, False)
+    train_pca(
+        train_paths, y_train, val_paths, y_val, test_paths, y_test
+    )
     
-    train_pca(train_paths, y_train, val_paths, y_val, test_paths, y_test, True)
-    train_lejepa(train_paths, y_train, val_paths, y_val, test_paths, y_test, True)
-    train_dino(train_paths, y_train, val_paths, y_val, test_paths, y_test, True)
+    train_emphysema_with_lejepa(
+        train_paths, y_train, val_paths, y_val, test_paths, y_test
+    )
     
+    train_dino(
+        train_paths, y_train, val_paths, y_val, test_paths, y_test
+    )
+    
+    train_pca(
+        train_paths, y_train, val_paths, y_val, test_paths, y_test, True
+    )
+    
+    train_emphysema_with_lejepa(
+        train_paths, y_train, val_paths, y_val, test_paths, y_test, True
+    )
+    
+    train_dino(
+        train_paths, y_train, val_paths, y_val, test_paths, y_test, True
+    )
+
 if __name__ == '__main__':
     main()

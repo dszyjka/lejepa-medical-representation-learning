@@ -229,8 +229,21 @@ def save_LeJEPA(net, probe, opt, scheduler, scaler, epoch, test_acc, filename):
 
     torch.save(model_state, filename)
 
-def train_LeJEPA(net, sigreg, probe, train_loader, val_loader, epochs, lr, eta_min, lamb, filename, logging=None):
-    # Optimizer and scheduler
+def train_LeJEPA(
+    net,
+    sigreg,
+    probe,
+    train_loader,
+    val_loader,
+    epochs,
+    lr,
+    eta_min,
+    lamb,
+    filename,
+    logging=None
+):
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    
     g1 = {"params": net.parameters(), "lr": lr, "weight_decay": 5e-2}
     g2 = {"params": probe.parameters(), "lr": 1e-3, "weight_decay": 1e-7}
     opt = torch.optim.AdamW([g1, g2])
@@ -241,7 +254,7 @@ def train_LeJEPA(net, sigreg, probe, train_loader, val_loader, epochs, lr, eta_m
     s2 = CosineAnnealingLR(opt, T_max=total_steps - warmup_steps, eta_min=eta_min)
     scheduler = SequentialLR(opt, schedulers=[s1, s2], milestones=[warmup_steps])
     
-    scaler = GradScaler("cuda")
+    scaler = GradScaler(device)
  
     logs = ''
     best_val_acc = 0
@@ -256,8 +269,8 @@ def train_LeJEPA(net, sigreg, probe, train_loader, val_loader, epochs, lr, eta_m
     
         for vs, y in loop:
             with autocast("cuda", dtype=torch.float16): # bfloat16
-                vs = vs.to("cuda", non_blocking=True)
-                y = y.to("cuda", non_blocking=True)
+                vs = vs.to(device, non_blocking=True)
+                y = y.to(device, non_blocking=True)
     
                 emb, proj = net(vs)
                 inv_loss = (proj.mean(0) - proj).square().mean()
@@ -283,8 +296,8 @@ def train_LeJEPA(net, sigreg, probe, train_loader, val_loader, epochs, lr, eta_m
                 Probe=f"{probe_loss.item():.4f}"
             )
             
-            if logging is not None:
-                logs += '\n' + str(loop)
+        if logging is not None:
+            logs += '\n' + str(loop)
     
         # Evaluation
         net.eval()
@@ -351,22 +364,17 @@ def evaluate_LeJEPA(net, probe, test_loader, device, class_names, V=3, threshold
             batch_size = vs.size(0)
 
             with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=(device.type == "cuda")):
-                # Wyciągamy embeddingi z backbone'u: kształt (N * V, 512)
                 emb = net(vs)[0]
-                # Predykcje dla każdego widoku: kształt (N, V)
                 logits = probe(emb).view(batch_size, V)
-                # Uśrednienie prawdopodobieństw z V widoków dla każdego pacjenta: kształt (N,)
                 probs = torch.sigmoid(logits).mean(dim=1)
 
             all_probs.append(probs.cpu())
             all_targets.append(y.cpu())
 
-    # Połączenie wyników ze wszystkich batchy w pojedyncze wektory
     y_probs = torch.cat(all_probs).numpy()
     y_true = torch.cat(all_targets).numpy()
     y_pred = (y_probs >= threshold).astype(int)
 
-    # Obliczenie metryk medycznych i klasyfikacyjnych
     acc = accuracy_score(y_true, y_pred)
     auroc = roc_auc_score(y_true, y_probs)
     
