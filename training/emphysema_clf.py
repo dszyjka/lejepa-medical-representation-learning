@@ -11,6 +11,7 @@ from sklearn.decomposition import PCA
 from PCA_LeJEPA_comparison_2D import ConvNextEncoder, SIGReg
 import gc
 import pickle
+import subprocess
 from train_funcs import (
     evaluate_test_set,
     train_model,
@@ -574,6 +575,11 @@ def create_file_paths():
     Path('output/emphysema/weights/').mkdir(parents=True, exist_ok=True)
     Path('output/emphysema/logs/').mkdir(parents=True, exist_ok=True)
 
+def push_logs(commit_msg):
+    subprocess.run([
+        "bash", "/DATA512/dszyjka/push_logs_to_gh.sh", commit_msg
+    ])
+
 def main():
     create_file_paths()
     labels = pd.read_csv('/DATA512/ct-rate/train_predicted_labels.csv')
@@ -632,25 +638,31 @@ def main():
         train_paths, y_train, val_paths, y_val, test_paths, y_test
     )
     train_pca(pca_train_ds, pca_val_ds, pca_test_ds)
+    push_logs('docs: add pca training logs')
 
     train_emphysema_with_lejepa(
         train_paths, y_train, val_paths, y_val, test_paths, y_test
     )
+    push_logs('docs: add lejepa training logs')
     
     train_dino(
         train_paths, y_train, val_paths, y_val, test_paths, y_test
     )
+    push_logs('docs: add dinov2 training logs')
     
     train_pca(pca_train_ds, pca_val_ds, pca_test_ds, True)
+    push_logs('docs: add pca training logs')
     del pca_train_ds, pca_val_ds, pca_test_ds; gc.collect()
     
     train_emphysema_with_lejepa(
         train_paths, y_train, val_paths, y_val, test_paths, y_test, True
     )
+    push_logs('docs: add lejepa training logs')
     
     train_dino(
         train_paths, y_train, val_paths, y_val, test_paths, y_test, True
     )
+    push_logs('docs: add dinov2 training logs')
 
 if __name__ == '__main__':
     main()
