@@ -583,11 +583,11 @@ def push_logs(commit_msg):
 def main():
     create_file_paths()
     labels = pd.read_csv(
-        'lejepa-medical-representation-learning/data/ct-rate/train_predicted_labels.csv'
+        '/data/ct-rate/train_predicted_labels.csv'
     )
 
     scans_path = Path(
-        'lejepa-medical-representation-learning/data/ct-rate/emphysema-views'
+        '/data/ct-rate/emphysema-views'
     )
     scan_paths = sorted(scans_path.rglob('*.npy'))
 
