@@ -11,7 +11,7 @@ from scipy.ndimage import map_coordinates
 from ctrate_downloader import run_download
 from scipy.spatial.transform import Rotation
 
-OUT_DIR = Path('/data/ct-rate/emphysema-views')
+OUT_DIR = Path('data/ct-rate/emphysema-views')
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 def extract_oblique_slice(volume,
@@ -159,7 +159,7 @@ if __name__ == '__main__':
         ])
 
     data = pd.read_csv(
-        '/data/ct-rate/train_predicted_labels.csv'
+        'data/ct-rate/train_predicted_labels.csv'
     )
     data = data[~data['VolumeName'].isin(already_downloaded)]
     

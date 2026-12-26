@@ -26,7 +26,7 @@ def get_from_hf(name, hf_token, directory_name, repo_id):
                     token=hf_token,
                     subfolder=subfolder_,
                     filename=name,
-                    local_dir='/DATA512/ct-rate',
+                    local_dir='data/ct-rate',
                     )
         paths.append(path)
     return paths
@@ -49,7 +49,7 @@ def process_scan(scan, hf_token, file_lock, prepare_views_func):
     directory_name = "dataset/train/"
     # directory_name = "dataset/test"
     
-    metadata = pd.read_csv('/DATA512/ct-rate/train_metadata.csv')
+    metadata = pd.read_csv('data/ct-rate/train_metadata.csv')
     meta_idx = metadata.set_index('VolumeName')
 
     status = "Ok"
@@ -64,7 +64,7 @@ def process_scan(scan, hf_token, file_lock, prepare_views_func):
         if not check_scan_correctness(img):
             # print(f'Scan: {scan} is probably incorrect - must be verified')
             with file_lock:
-                with open('/DATA512/dszyjka/scans-to-verify.txt', 'a') as f:
+                with open('data/scans-to-verify.txt', 'a') as f:
                     f.write(f'{scan}\n')
                     f.flush()
             status = "incorrect"
