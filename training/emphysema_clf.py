@@ -577,14 +577,14 @@ def create_file_paths():
 
 def push_logs(commit_msg):
     subprocess.run([
-        "bash", "/DATA512/dszyjka/push_logs_to_gh.sh", commit_msg
+        "bash", "push_logs_to_gh.sh", commit_msg
     ])
 
 def main():
     create_file_paths()
-    labels = pd.read_csv('/DATA512/ct-rate/train_predicted_labels.csv')
+    labels = pd.read_csv('/data/ct-rate/train_predicted_labels.csv')
 
-    scans_path = Path('/DATA512/ct-rate/emphysema-views')
+    scans_path = Path('/data/ct-rate/emphysema-views')
     scan_paths = sorted(scans_path.rglob('*.npy'))
 
     patient_ids = []
