@@ -145,6 +145,9 @@ class DinoDataset(Dataset):
             windowed = np.clip(np.transpose(hwc, axes=(2, 0, 1)), 0.0, 1.0)
             
         tensor = self.process_slices_for_dino(windowed, target_size=(224, 224))
+
+        indices = torch.randperm(tensor.shape[0], device=tensor.device)
+        tensor = tensor[indices]
         
         return tensor, label
     
@@ -161,8 +164,10 @@ class GoodViews(Dataset):
         path = self.scan_paths[index]
         label = self.labels[index]
 
-        slices = np.load(path).astype(np.float32)
-        windowed = window_ct(slices, -600, 1500).astype(np.float32)
+        views = np.load(path).astype(np.float32)
+        views = views[np.random.permutation(views.shape[0])]
+
+        windowed = window_ct(views, -600, 1500).astype(np.float32)
 
         views = torch.from_numpy(windowed).unsqueeze(1)
         views = F.interpolate(
@@ -193,6 +198,8 @@ class PCADataset(Dataset):
         label = int(self.labels[index])
 
         views = np.load(path).astype(np.float32)
+        views = views[np.random.permutation(views.shape[0])]
+        
         windowed = window_ct(views, wl=-600, ww=1500).astype(np.float32)
 
         views = torch.from_numpy(windowed).unsqueeze(1)
@@ -297,7 +304,7 @@ def train_dino(
         train_dataset,
         num_workers=4,
         persistent_workers=True,
-        batch_size=64,
+        batch_size=32,
         shuffle=True,
         pin_memory=True
     )
@@ -307,7 +314,7 @@ def train_dino(
         val_dataset,
         num_workers=4,
         persistent_workers=True,
-        batch_size=64,
+        batch_size=32,
         shuffle=False,
         pin_memory=True
     )
@@ -315,7 +322,7 @@ def train_dino(
     test_dataset = DinoDataset(test_paths, y_test)
     test_loader = DataLoader(
         test_dataset,
-        batch_size=64,
+        batch_size=32,
         shuffle=False,
         pin_memory=True
     )
@@ -402,7 +409,7 @@ def train_emphysema_with_lejepa(
         train_dataset,
         num_workers=4,
         persistent_workers=True,
-        batch_size=64,
+        batch_size=32,
         shuffle=True,
         pin_memory=True,
         drop_last=True)
@@ -412,14 +419,14 @@ def train_emphysema_with_lejepa(
         val_dataset,
         num_workers=4,
         persistent_workers=True,
-        batch_size=64,
+        batch_size=32,
         shuffle=False,
         pin_memory=True)
 
     test_dataset = GoodViews(test_paths, y_test)
     test_loader = DataLoader(
         test_dataset,
-        batch_size=64,
+        batch_size=32,
         shuffle=False,
         pin_memory=True)
     
@@ -576,9 +583,17 @@ def create_file_paths():
     Path('output/emphysema/logs/').mkdir(parents=True, exist_ok=True)
 
 def push_logs(commit_msg):
-    subprocess.run([
-        "bash", "/DATA512/dszyjka/push_logs_to_gh.sh", commit_msg
-    ])
+    try:
+        subprocess.run(
+            [
+                "bash",
+                "/DATA512/dszyjka/push_logs_to_gh.sh",
+                commit_msg
+            ],
+            check=True
+        )
+    except Exception as e:
+        print(e)
 
 def main():
     create_file_paths()
@@ -598,6 +613,11 @@ def main():
         nii_name = f'{el.stem}.nii.gz'
         y.append(labels_dict[nii_name])
         
+    y_arr = np.array(y)
+    
+    print(f'Emphysema scans count: {np.sum(y_arr == 1)}')
+    print(f'Non emphysema scans count: {np.sum(y_arr == 0)}')
+
     sgkf_test = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=42)
     train_val_idx, test_idx = next(sgkf_test.split(scan_paths, y, patient_ids))
     
@@ -652,7 +672,9 @@ def main():
     
     train_pca(pca_train_ds, pca_val_ds, pca_test_ds, True)
     push_logs('docs: add pca training logs')
-    del pca_train_ds, pca_val_ds, pca_test_ds; gc.collect()
+    
+    del pca_train_ds, pca_val_ds, pca_test_ds
+    gc.collect()
     
     train_emphysema_with_lejepa(
         train_paths, y_train, val_paths, y_val, test_paths, y_test, True

@@ -257,6 +257,7 @@ def train_LeJEPA(
     logs = ''
     best_val_acc = 0
     best_test_auroc = 0
+    best_val_loss = np.inf
     print(f"Starting training for {epochs} epochs...")
     # Training
     for epoch in range(epochs):
@@ -331,9 +332,11 @@ def train_LeJEPA(
         val_auroc = roc_auc_score(y_true, y_probs)
 
         val_acc = correct / total_samples
-        if val_acc > best_val_acc:
+        if val_loss < best_val_loss:
+        #if val_acc > best_val_acc:
         #if test_auroc > best_test_auroc:
-            best_val_acc = val_acc
+            #best_val_acc = val_acc
+            best_val_loss = val_loss
             #best_test_auroc = test_auroc
             save_LeJEPA(net, probe, opt, scheduler, scaler, epoch, val_acc, filename)
     
