@@ -320,8 +320,9 @@ def train_LeJEPA(
 
                 preds = (probs >= 0.5).long()
                 correct += (preds == y.long()).sum().item()
-                total_samples += vs.size(0)
-                val_loss_accum += val_loss.item()
+                batch_size = vs.size(0)
+                total_samples += batch_size
+                val_loss_accum += val_loss.item() * batch_size
 
                 all_probs.append(probs.cpu())
                 all_targets.append(y.cpu())
@@ -332,7 +333,7 @@ def train_LeJEPA(
         val_auroc = roc_auc_score(y_true, y_probs)
 
         val_acc = correct / total_samples
-        avg_val_loss = val_loss_accum / len(val_loader)
+        avg_val_loss = val_loss_accum / total_samples
         if avg_val_loss < best_val_loss:
             best_val_loss = avg_val_loss
         #if val_acc > best_val_acc:
