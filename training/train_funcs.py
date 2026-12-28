@@ -332,11 +332,12 @@ def train_LeJEPA(
         val_auroc = roc_auc_score(y_true, y_probs)
 
         val_acc = correct / total_samples
-        if val_loss < best_val_loss:
+        avg_val_loss = val_loss_accum / len(val_loader)
+        if avg_val_loss < best_val_loss:
+            best_val_loss = avg_val_loss
         #if val_acc > best_val_acc:
         #if test_auroc > best_test_auroc:
             #best_val_acc = val_acc
-            best_val_loss = val_loss
             #best_test_auroc = test_auroc
             save_LeJEPA(net, probe, opt, scheduler, scaler, epoch, val_acc, filename)
     
