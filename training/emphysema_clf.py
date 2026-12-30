@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 import torch
-from torch.utils.data import DataLoader, Dataset, TensorDataset
+from torch.utils.data import DataLoader, Dataset, TensorDataset, WeightedRandomSampler
 from pathlib import Path
 from torch import nn
 import albumentations as A
@@ -12,6 +12,7 @@ from PCA_LeJEPA_comparison_2D import ConvNextEncoder, SIGReg
 import gc
 import pickle
 import subprocess
+import cv2
 from train_funcs import (
     evaluate_test_set,
     train_model,
@@ -111,12 +112,12 @@ class DinoDataset(Dataset):
                     border_mode=0,
                     p=0.5,
                 ),
-                A.RandomBrightnessContrast(
-                    brightness_limit=0.1,
-                    contrast_limit=0.1, 
-                    p=0.5
-                ),
-                A.GaussNoise(std_range=(0.01, 0.04), p=0.3),
+                #A.RandomBrightnessContrast(
+                #    brightness_limit=0.1,
+                #    contrast_limit=0.1, 
+                #    p=0.5
+                #),
+                #A.GaussNoise(std_range=(0.01, 0.04), p=0.3),
             ])
         else:
             self.transform = None
@@ -145,6 +146,9 @@ class DinoDataset(Dataset):
             windowed = np.clip(np.transpose(hwc, axes=(2, 0, 1)), 0.0, 1.0)
             
         tensor = self.process_slices_for_dino(windowed, target_size=(224, 224))
+
+        indices = torch.randperm(tensor.shape[0], device=tensor.device)
+        tensor = tensor[indices]
         
         return tensor, label
     
@@ -152,17 +156,45 @@ class DinoDataset(Dataset):
         return len(self.scan_paths)
     
 class GoodViews(Dataset):
-    def __init__(self, scan_paths, labels, target_size=(224, 224)):
+    def __init__(self, scan_paths, labels, target_size=(224, 224), transform=False):
         self.scan_paths = scan_paths
         self.labels = labels
         self.target_size = target_size
+        if transform:
+            self.transform = A.Compose([
+                A.Affine(
+                    scale=(0.8, 1.2),
+                    translate_percent=(-0.05, 0.05),
+                    rotate=(-10, 10),
+                    border_mode=0,
+                    p=0.5,
+                ),
+                #A.RandomBrightnessContrast(
+                #    brightness_limit=0.1,
+                #    contrast_limit=0.1, 
+                #    p=0.5
+                #),
+                #A.GaussNoise(std_range=(0.01, 0.04), p=0.3),
+                A.Resize(height=target_size[0], width=target_size[1], interpolation=cv2.INTER_AREA),
+            ])
+        else:
+            self.transform = A.Compose([
+                A.Resize(height=target_size[0], width=target_size[1], interpolation=cv2.INTER_AREA),
+            ])
         
     def __getitem__(self, index):
         path = self.scan_paths[index]
         label = self.labels[index]
 
-        slices = np.load(path).astype(np.float32)
-        windowed = window_ct(slices, -600, 1500).astype(np.float32)
+        views = np.load(path).astype(np.float32)
+        views = views[np.random.permutation(views.shape[0])]
+
+        windowed = window_ct(views, -600, 1500).astype(np.float32)
+        
+        if self.transform:
+            hwc = np.transpose(windowed, axes=(1, 2, 0))
+            hwc = self.transform(image=hwc)['image']
+            windowed = np.clip(np.transpose(hwc, axes=(2, 0, 1)), 0.0, 1.0)
 
         views = torch.from_numpy(windowed).unsqueeze(1)
         views = F.interpolate(
@@ -193,6 +225,8 @@ class PCADataset(Dataset):
         label = int(self.labels[index])
 
         views = np.load(path).astype(np.float32)
+        views = views[np.random.permutation(views.shape[0])]
+        
         windowed = window_ct(views, wl=-600, ww=1500).astype(np.float32)
 
         views = torch.from_numpy(windowed).unsqueeze(1)
@@ -297,7 +331,7 @@ def train_dino(
         train_dataset,
         num_workers=4,
         persistent_workers=True,
-        batch_size=64,
+        batch_size=32,
         shuffle=True,
         pin_memory=True
     )
@@ -307,7 +341,7 @@ def train_dino(
         val_dataset,
         num_workers=4,
         persistent_workers=True,
-        batch_size=64,
+        batch_size=32,
         shuffle=False,
         pin_memory=True
     )
@@ -315,7 +349,7 @@ def train_dino(
     test_dataset = DinoDataset(test_paths, y_test)
     test_loader = DataLoader(
         test_dataset,
-        batch_size=64,
+        batch_size=32,
         shuffle=False,
         pin_memory=True
     )
@@ -398,34 +432,48 @@ def train_emphysema_with_lejepa(
     linear_probe=False
 ):
     train_dataset = GoodViews(train_paths, y_train)
+
+    targets = torch.tensor(y_train, dtype=torch.long)
+    class_counts = torch.bincount(targets)
+    class_weights = 1.0 / class_counts.float()
+    sample_weights = class_weights[targets]
+    
+    sampler = WeightedRandomSampler(
+        weights=sample_weights,
+        num_samples=len(sample_weights),
+        replacement=True
+    )
+    
     train_loader = DataLoader(
         train_dataset,
         num_workers=4,
         persistent_workers=True,
-        batch_size=64,
-        shuffle=True,
+        batch_size=16,
+        #shuffle=True,
+        sampler=sampler,
         pin_memory=True,
-        drop_last=True)
+        drop_last=True
+    )
 
     val_dataset = GoodViews(val_paths, y_val)
     val_loader = DataLoader(
         val_dataset,
         num_workers=4,
         persistent_workers=True,
-        batch_size=64,
+        batch_size=16,
         shuffle=False,
         pin_memory=True)
 
     test_dataset = GoodViews(test_paths, y_test)
     test_loader = DataLoader(
         test_dataset,
-        batch_size=64,
+        batch_size=16,
         shuffle=False,
         pin_memory=True)
     
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     clear_gpu()
-    epochs = 500
+    epochs = 300
     
     net = ConvNextEncoder(proj_dim=16, in_chans=1).to(device)
     sigreg = SIGReg().to(device)
@@ -438,9 +486,13 @@ def train_emphysema_with_lejepa(
     else:
         probe = nn.Sequential(
             nn.LayerNorm(512),
-            nn.Linear(512, 64),
+            nn.Linear(512, 256),
             nn.GELU(),
-            nn.Dropout(0.5),
+            #nn.Dropout(0.5),
+            nn.Linear(256, 128),
+            nn.GELU(),
+            #nn.Dropout(0.5),
+            nn.Linear(128, 64),
             nn.Linear(64, 1)
         ).to(device)
     
@@ -462,8 +514,8 @@ def train_emphysema_with_lejepa(
         train_loader,
         val_loader,
         epochs,
-        2e-3,
-        1e-4,
+        1e-3,
+        1e-5,
         0.02,
         weights_filename,
         logging=logging
@@ -494,7 +546,7 @@ def train_emphysema_with_lejepa(
             (y_probs, y_pred, y_true),
             file
         )
-        
+
 def train_pca(train_ds, val_ds, test_ds, linear_probe=False):
     clear_gpu()
     
@@ -503,7 +555,7 @@ def train_pca(train_ds, val_ds, test_ds, linear_probe=False):
     test_loader = DataLoader(test_ds, batch_size=64, shuffle=False, pin_memory=True)
     
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    epochs = 300
+    epochs = 100
     
     logging = dict()
     
@@ -569,25 +621,36 @@ def train_pca(train_ds, val_ds, test_ds, linear_probe=False):
             ),
             file
         )
-        
+
 def create_file_paths():
+    print('creating paths')
     Path('output/emphysema/results/').mkdir(parents=True, exist_ok=True)
     Path('output/emphysema/weights/').mkdir(parents=True, exist_ok=True)
     Path('output/emphysema/logs/').mkdir(parents=True, exist_ok=True)
+    print('created paths')
 
 def push_logs(commit_msg):
-    subprocess.run([
-        "bash", "push_logs_to_gh.sh", commit_msg
-    ])
+    script_path = Path(__file__).parent.parent / "push_logs_to_gh.sh"
+
+    windows_path = script_path.resolve().as_posix()
+    wsl_path = "/mnt/" + windows_path[0].lower() + windows_path[2:]
+
+    subprocess.run(
+        ["wsl", "bash", wsl_path, commit_msg],
+        check=True
+    )
 
 def main():
     create_file_paths()
     labels = pd.read_csv(
-        '/data/ct-rate/train_predicted_labels.csv'
+        '''C:\\Users\\dawid\\OneDrive\\Pulpit\\LeJEPA\
+\\lejepa-medical-representation-learning\\data\\ct-rate\
+\\train_predicted_labels.csv'''
     )
 
     scans_path = Path(
-        '/data/ct-rate/emphysema-views'
+        '''C:\\Users\\dawid\\OneDrive\\Pulpit\\LeJEPA\
+\\lejepa-medical-representation-learning\\data\\ct-rate\\emphysema-views'''
     )
     scan_paths = sorted(scans_path.rglob('*.npy'))
 
@@ -601,6 +664,11 @@ def main():
         
         nii_name = f'{el.stem}.nii.gz'
         y.append(labels_dict[nii_name])
+
+    y_arr = np.array(y)
+    
+    print(f'Emphysema scans count: {np.sum(y_arr == 1)}')
+    print(f'Non emphysema scans count: {np.sum(y_arr == 0)}')
         
     sgkf_test = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=42)
     train_val_idx, test_idx = next(sgkf_test.split(scan_paths, y, patient_ids))
@@ -638,35 +706,38 @@ def main():
         val_paths.append(train_val_paths[i])
         y_val.append(y_train_val[i])
         
+    train_emphysema_with_lejepa(
+        train_paths, y_train, val_paths, y_val, test_paths, y_test
+    )
+    # push_logs('docs: add lejepa training logs')   
+    
+    train_dino(
+        train_paths, y_train, val_paths, y_val, test_paths, y_test, True
+    )
+    # push_logs('docs: add dinov2 training logs')
+        
+    train_dino(
+        train_paths, y_train, val_paths, y_val, test_paths, y_test
+    )
+    # push_logs('docs: add dinov2 training logs') 
+    
     pca_train_ds, pca_val_ds, pca_test_ds = prepare_pca_datasets(
         train_paths, y_train, val_paths, y_val, test_paths, y_test
     )
-    train_pca(pca_train_ds, pca_val_ds, pca_test_ds)
-    push_logs('docs: add pca training logs')
-
-    train_emphysema_with_lejepa(
-        train_paths, y_train, val_paths, y_val, test_paths, y_test
-    )
-    push_logs('docs: add lejepa training logs')
     
-    train_dino(
-        train_paths, y_train, val_paths, y_val, test_paths, y_test
-    )
-    push_logs('docs: add dinov2 training logs')
+    train_pca(pca_train_ds, pca_val_ds, pca_test_ds)
+    # push_logs('docs: add pca training logs')
     
     train_pca(pca_train_ds, pca_val_ds, pca_test_ds, True)
-    push_logs('docs: add pca training logs')
-    del pca_train_ds, pca_val_ds, pca_test_ds; gc.collect()
+    # push_logs('docs: add pca training logs')
+    del pca_train_ds, pca_val_ds, pca_test_ds
+    gc.collect()
     
     train_emphysema_with_lejepa(
         train_paths, y_train, val_paths, y_val, test_paths, y_test, True
     )
-    push_logs('docs: add lejepa training logs')
-    
-    train_dino(
-        train_paths, y_train, val_paths, y_val, test_paths, y_test, True
-    )
-    push_logs('docs: add dinov2 training logs')
+    # push_logs('docs: add lejepa training logs')
 
 if __name__ == '__main__':
     main()
+    

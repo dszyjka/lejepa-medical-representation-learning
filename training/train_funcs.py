@@ -21,6 +21,7 @@ def compute_metrics(labels: np.ndarray, probs: np.ndarray, threshold: float = 0.
     tn, fp, fn, tp = confusion_matrix(labels, preds, labels=[0, 1]).ravel()
 
     return {
+        "accuracy": accuracy_score(labels, preds),
         "auroc": roc_auc_score(labels, probs),
         "pr_auc": average_precision_score(labels, probs),
         "f1": f1_score(labels, preds, zero_division=0),
@@ -153,7 +154,7 @@ def train_model(
     history = {
     "train_loss": [], "val_loss": [],
     "auroc": [], "pr_auc": [], "grad_norm": [],
-    "f1": [], "sens": [], "spec": [],
+    "f1": [], "sens": [], "spec": [], "accuracy": []
     }
 
     best_auroc = 0.0
@@ -162,7 +163,7 @@ def train_model(
     logs = ''
 
     table = f"{'Ep':>3} | {'TrLoss':>7} | {'VaLoss':>7} | {'AUROC':>6} | \
-{'PR-AUC':>6} | {'F1':>6} | {'Sens':>6} | {'Spec':>6} | {'GradNorm':>6}"
+{'PR-AUC':>6} | {'F1':>6} | {'Sens':>6} | {'Spec':>6} | {'ValAcc':>6}"
     lines = "-" * 82
 
     print(table)
@@ -201,7 +202,7 @@ def train_model(
         epoch_results = f"{epoch:>3} | {train_loss:>7.4f} | {val_loss:>7.4f} | \
 {metrics['auroc']:>6.4f} | {metrics['pr_auc']:>6.4f} | \
 {metrics['f1']:>6.4f} | {metrics['sens']:>6.4f} | {metrics['spec']:>6.4f} | \
-{avg_grad_norm:>6.4f}{marker}"
+{metrics["accuracy"]:>6.4f}{marker}"
 
         print(epoch_results)
         
@@ -242,7 +243,7 @@ def train_LeJEPA(
 ):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     
-    g1 = {"params": net.parameters(), "lr": lr, "weight_decay": 5e-2}
+    g1 = {"params": net.parameters(), "lr": lr}#, "weight_decay": 5e-2}
     g2 = {"params": probe.parameters(), "lr": 1e-3, "weight_decay": 1e-7}
     opt = torch.optim.AdamW([g1, g2])
     
@@ -284,8 +285,10 @@ def train_LeJEPA(
             opt.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.step(opt)
+            scaler_before = scaler.get_scale()
             scaler.update()
-            scheduler.step()
+            if scaler_before <= scaler.get_scale():
+                scheduler.step()
     
             # Update progress bar metrics
             train_loss_accum += loss.item()
@@ -303,6 +306,7 @@ def train_LeJEPA(
         correct = 0
         total_samples = 0.0
         val_loss_accum = 0.0
+        best_val_loss = np.inf
         all_probs = []
         all_targets = []
         with torch.inference_mode():
@@ -319,8 +323,9 @@ def train_LeJEPA(
 
                 preds = (probs >= 0.5).long()
                 correct += (preds == y.long()).sum().item()
-                total_samples += vs.size(0)
-                val_loss_accum += val_loss.item()
+                batch_size = vs.size(0)
+                total_samples += batch_size
+                val_loss_accum += val_loss.item() * batch_size
 
                 all_probs.append(probs.cpu())
                 all_targets.append(y.cpu())
@@ -331,9 +336,12 @@ def train_LeJEPA(
         val_auroc = roc_auc_score(y_true, y_probs)
 
         val_acc = correct / total_samples
-        if val_acc > best_val_acc:
+        avg_val_loss = val_loss_accum / total_samples
+        if avg_val_loss < best_val_loss:
+        #if val_acc > best_val_acc:
         #if test_auroc > best_test_auroc:
-            best_val_acc = val_acc
+            best_val_loss = avg_val_loss
+            #best_val_acc = val_acc
             #best_test_auroc = test_auroc
             save_LeJEPA(net, probe, opt, scheduler, scaler, epoch, val_acc, filename)
     
