@@ -9,22 +9,16 @@ import torch.nn.functional as F
 from torch.utils.data import random_split, TensorDataset, DataLoader
 from torchvision.transforms import v2
 import torchvision
-import timm
 import tqdm
 from torch.amp import GradScaler, autocast
 from torch.optim.lr_scheduler import LinearLR, CosineAnnealingLR, SequentialLR
-from torchvision.ops import MLP
-import os
 import gc
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
-from sklearn.model_selection import train_test_split
 import numpy as np
 import joblib
+from models.lejepa import ConvNextEncoder, SIGReg
 
-# ------------------------------------------------------------------------------
-# 1. Configuration (Replaces Hydra)
-# ------------------------------------------------------------------------------
 class Config:
     lamb = 0.02
     V = 4
@@ -34,64 +28,6 @@ class Config:
     bs = 128
     # Increased to 100 to allow the learning rate schedule to properly warm up and decay.
     epochs = 10
-
-# ------------------------------------------------------------------------------
-# 2. Modules and Dataset
-# ------------------------------------------------------------------------------
-class SIGReg(torch.nn.Module):
-    def __init__(self, knots=17):
-        super().__init__()
-        t = torch.linspace(0, 3, knots, dtype=torch.float32)
-        dt = 3 / (knots - 1)
-        weights = torch.full((knots,), 2 * dt, dtype=torch.float32)
-        weights[[0, -1]] = dt
-        window = torch.exp(-t.square() / 2.0)
-        self.register_buffer("t", t)
-        self.register_buffer("phi", window)
-        self.register_buffer("weights", weights * window)
-
-    def forward(self, proj):
-        A = torch.randn(proj.size(-1), 256, device="cuda")
-        A = A.div_(A.norm(p=2, dim=0))
-        x_t = (proj @ A).unsqueeze(-1) * self.t
-        err = (x_t.cos().mean(-3) - self.phi).square() + x_t.sin().mean(-3).square()
-        statistic = (err @ self.weights) * proj.size(-2)
-        return statistic.mean()
-
-class ViTEncoder(nn.Module):
-    def __init__(self, proj_dim=128):
-        super().__init__()
-        self.backbone = timm.create_model(
-            "vit_small_patch8_224",
-            pretrained=False,
-            num_classes=512,
-            drop_path_rate=0.1,
-            img_size=128,
-        )
-        self.proj = MLP(512, [2048, 2048, proj_dim], norm_layer=nn.BatchNorm1d)
-
-    def forward(self, x: torch.Tensor):
-        N, V = x.shape[:2]
-        emb = self.backbone(x.flatten(0, 1))
-        return emb, self.proj(emb).reshape(N, V, -1).transpose(0, 1)
-
-class ConvNextEncoder(nn.Module):
-    def __init__(self, proj_dim=128, in_chans=3):
-        super().__init__()
-        self.backbone = timm.create_model(
-            "convnextv2_nano",
-            pretrained=False,
-            num_classes=512,
-            drop_path_rate=0.1,
-            in_chans=in_chans
-            # img_size is removed since ConvNeXt adapts dynamically to spatial dimensions
-        )
-        self.proj = MLP(512, [2048, 2048, proj_dim], norm_layer=nn.BatchNorm1d)
-
-    def forward(self, x):
-        N, V = x.shape[:2]
-        emb = self.backbone(x.flatten(0, 1))
-        return emb, self.proj(emb).reshape(N, V, -1).transpose(0, 1)
 
 class PCADataset(torch.utils.data.Dataset):
     def __init__(self, ds):
@@ -274,9 +210,7 @@ def save_model(net, probe, opt, scheduler, scaler, epoch, test_acc):
     }
 
     torch.save(model_state, "LeJEPA_model_state.pth")
-# ------------------------------------------------------------------------------
-# 3. Main Training Loop
-# ------------------------------------------------------------------------------
+    
 def main():
     gc.collect()
     torch.cuda.empty_cache()

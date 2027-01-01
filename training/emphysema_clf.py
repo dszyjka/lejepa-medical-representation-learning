@@ -1,14 +1,13 @@
 import numpy as np
 import pandas as pd
 import torch
-from torch.utils.data import DataLoader, Dataset, TensorDataset, WeightedRandomSampler
+from torch.utils.data import DataLoader, TensorDataset, WeightedRandomSampler
 from pathlib import Path
 from torch import nn
-import albumentations as A
 import torch.nn.functional as F
 from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.decomposition import PCA
-from PCA_LeJEPA_comparison_2D import ConvNextEncoder, SIGReg
+from models.lejepa import ConvNextEncoder, SIGReg
 import gc
 import pickle
 import subprocess
@@ -18,12 +17,9 @@ from train_funcs import (
     train_LeJEPA,
     evaluate_LeJEPA
 )
-
-def window_ct(hu_slices, wl, ww):
-    low = wl - (ww / 2)
-    high = wl + (ww / 2)
-    clipped = np.clip(hu_slices, low, high)
-    return (clipped - low) / (high - low)
+from dataset_templates.dino import DinoDataset
+from dataset_templates.lejepa import GoodViews
+from dataset_templates.pca import PCADataset
 
 def clear_gpu():
     gc.collect()
@@ -96,122 +92,6 @@ class DinoEmphysema(nn.Module):
                 
         outputs = outputs.view(B, V, -1).mean(dim=1)
         return self.probe(outputs).squeeze(-1)
-        
-class DinoDataset(Dataset):
-    def __init__(self, scan_paths, labels, transform=False):
-        super().__init__()
-        self.scan_paths = scan_paths
-        self.labels = labels
-        if transform:
-            self.transform = A.Compose([
-                A.Affine(
-                    scale=(0.8, 1.2),
-                    translate_percent=(-0.05, 0.05),
-                    rotate=(-10, 10),
-                    border_mode=0,
-                    p=0.5,
-                ),
-                A.RandomBrightnessContrast(
-                    brightness_limit=0.1,
-                    contrast_limit=0.1, 
-                    p=0.5
-                ),
-                A.GaussNoise(std_range=(0.01, 0.04), p=0.3),
-            ])
-        else:
-            self.transform = None
-
-    def process_slices_for_dino(self, window_vhw, target_size=(224, 224)):
-        tensor = torch.from_numpy(window_vhw).unsqueeze(1)
-        tensor = F.interpolate(
-            tensor,
-            target_size,
-            mode="bilinear",
-            align_corners=False,
-            antialias=True
-        )
-        return tensor
-    
-    def __getitem__(self, index):
-        path = self.scan_paths[index]
-        label = self.labels[index]
-        
-        slices = np.load(path).astype(np.float32)
-        windowed = window_ct(slices, -600, 1500).astype(np.float32)
-        
-        if self.transform:
-            hwc = np.transpose(windowed, axes=(1, 2, 0))
-            hwc = self.transform(image=hwc)['image']
-            windowed = np.clip(np.transpose(hwc, axes=(2, 0, 1)), 0.0, 1.0)
-            
-        tensor = self.process_slices_for_dino(windowed, target_size=(224, 224))
-
-        indices = torch.randperm(tensor.shape[0], device=tensor.device)
-        tensor = tensor[indices]
-        
-        return tensor, label
-    
-    def __len__(self):
-        return len(self.scan_paths)
-    
-class GoodViews(Dataset):
-    def __init__(self, scan_paths, labels, target_size=(224, 224)):
-        self.scan_paths = scan_paths
-        self.labels = labels
-        self.target_size = target_size
-        
-    def __getitem__(self, index):
-        path = self.scan_paths[index]
-        label = self.labels[index]
-
-        views = np.load(path).astype(np.float32)
-        views = views[np.random.permutation(views.shape[0])]
-
-        windowed = window_ct(views, -600, 1500).astype(np.float32)
-
-        views = torch.from_numpy(windowed).unsqueeze(1)
-        views = F.interpolate(
-            views,
-            self.target_size,
-            mode="bilinear",
-            align_corners=False,
-            antialias=True
-        )
-
-        return views, label
-
-    def __len__(self):
-        return len(self.scan_paths)
-    
-class PCADataset(Dataset):
-    def __init__(self, scan_paths, labels, target_size=(64, 64)):
-        self.scan_paths = scan_paths
-        self.labels = labels
-        self.target_size = target_size
-
-    def __getitem__(self, index: int):
-        path = self.scan_paths[index]
-        label = int(self.labels[index])
-
-        views = np.load(path).astype(np.float32)
-        views = views[np.random.permutation(views.shape[0])]
-        
-        windowed = window_ct(views, wl=-600, ww=1500).astype(np.float32)
-
-        views = torch.from_numpy(windowed).unsqueeze(1)
-        views = F.interpolate(
-            views,
-            size=self.target_size,
-            mode="bilinear",
-            align_corners=False,
-            antialias=True,
-        )
-
-        flat_views = views.view(views.size(0), -1)
-        return flat_views, label
-
-    def __len__(self) -> int:
-        return len(self.scan_paths)
     
 class PCAProbe(nn.Module):
     def __init__(self, probe):
@@ -235,7 +115,6 @@ def transform_split_to_tensor_ds(paths, labels, pca, target_size=(64, 64)):
         y_chunks.append(y_batch)
 
     return TensorDataset(torch.cat(emb_chunks, dim=0), torch.cat(y_chunks, dim=0))
-
 
 def prepare_pca_datasets(
     train_paths,
