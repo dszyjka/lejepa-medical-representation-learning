@@ -19,6 +19,7 @@ from sklearn.metrics import (
 def compute_metrics(labels: np.ndarray, probs: np.ndarray, threshold: float = 0.5) -> dict:
     preds = (probs >= threshold).astype(int)
     tn, fp, fn, tp = confusion_matrix(labels, preds, labels=[0, 1]).ravel()
+    acc = accuracy_score(labels, preds)
 
     return {
         "auroc": roc_auc_score(labels, probs),
@@ -26,6 +27,7 @@ def compute_metrics(labels: np.ndarray, probs: np.ndarray, threshold: float = 0.
         "f1": f1_score(labels, preds, zero_division=0),
         "sens": tp / (tp + fn) if (tp + fn) > 0 else 0.0,
         "spec": tn / (tn + fp) if (tn + fp) > 0 else 0.0,
+        "accuracy": acc,
     }
 
 
@@ -153,7 +155,7 @@ def train_model(
     history = {
     "train_loss": [], "val_loss": [],
     "auroc": [], "pr_auc": [], "grad_norm": [],
-    "f1": [], "sens": [], "spec": [],
+    "f1": [], "sens": [], "spec": [], "accuracy": []
     }
 
     best_auroc = 0.0
@@ -162,7 +164,7 @@ def train_model(
     logs = ''
 
     table = f"{'Ep':>3} | {'TrLoss':>7} | {'VaLoss':>7} | {'AUROC':>6} | \
-{'PR-AUC':>6} | {'F1':>6} | {'Sens':>6} | {'Spec':>6} | {'GradNorm':>6}"
+{'PR-AUC':>6} | {'F1':>6} | {'Sens':>6} | {'Spec':>6} | {'ValAcc':>6}"
     lines = "-" * 82
 
     print(table)
@@ -201,7 +203,7 @@ def train_model(
         epoch_results = f"{epoch:>3} | {train_loss:>7.4f} | {val_loss:>7.4f} | \
 {metrics['auroc']:>6.4f} | {metrics['pr_auc']:>6.4f} | \
 {metrics['f1']:>6.4f} | {metrics['sens']:>6.4f} | {metrics['spec']:>6.4f} | \
-{avg_grad_norm:>6.4f}{marker}"
+{metrics['accuracy']:>6.4f}{marker}"
 
         print(epoch_results)
         
@@ -306,6 +308,7 @@ def train_LeJEPA(
         val_loss_accum = 0.0
         all_probs = []
         all_targets = []
+        all_preds = []
         with torch.inference_mode():
             for vs, y in val_loader:
                 vs = vs.to(device, non_blocking=True)
@@ -326,11 +329,18 @@ def train_LeJEPA(
 
                 all_probs.append(probs.cpu())
                 all_targets.append(y.cpu())
+                all_preds.append(preds.cpu())
 
         y_probs = torch.cat(all_probs).numpy()
         y_true = torch.cat(all_targets).numpy()
+        y_preds = torch.cat(all_preds).numpy()
 
         val_auroc = roc_auc_score(y_true, y_probs)
+        
+        classes = {0: 'Healthy', 1: 'Emphysema'}
+        predicted_classes, counts = np.unique(y_preds, return_counts=True)
+        for cls, count in zip(predicted_classes, counts):
+            print(f'{classes[cls]}: {count}')
 
         val_acc = correct / total_samples
         avg_val_loss = val_loss_accum / total_samples

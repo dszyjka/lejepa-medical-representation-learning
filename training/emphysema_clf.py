@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 import torch
-from torch.utils.data import DataLoader, Dataset, TensorDataset
+from torch.utils.data import DataLoader, Dataset, TensorDataset, WeightedRandomSampler
 from pathlib import Path
 from torch import nn
 import albumentations as A
@@ -178,10 +178,6 @@ class GoodViews(Dataset):
             antialias=True
         )
 
-        mean = views.mean(dim=(1,2,3), keepdim=True)
-        std = views.std(dim=(1,2,3), keepdim=True)
-        views = (views - mean) / (std + 1e-6)
-
         return views, label
 
     def __len__(self):
@@ -210,10 +206,6 @@ class PCADataset(Dataset):
             align_corners=False,
             antialias=True,
         )
-
-        mean = views.mean(dim=(1, 2, 3), keepdim=True)
-        std = views.std(dim=(1, 2, 3), keepdim=True)
-        views = (views - mean) / (std + 1e-6)
 
         flat_views = views.view(views.size(0), -1)
         return flat_views, label
@@ -405,14 +397,28 @@ def train_emphysema_with_lejepa(
     linear_probe=False
 ):
     train_dataset = GoodViews(train_paths, y_train)
+    
+    targets = torch.tensor(y_train)
+    class_counts = torch.bincount(targets)
+    class_weights = 1.0 / class_counts.float()
+    sample_weights = class_weights[targets]
+    
+    sampler = WeightedRandomSampler(
+        weights=sample_weights,
+        num_samples=len(sample_weights),
+        replacement=True
+    )
+    
     train_loader = DataLoader(
         train_dataset,
         num_workers=4,
         persistent_workers=True,
-        batch_size=32,
+        batch_size=64,
         shuffle=True,
+        #sampler=sampler,
         pin_memory=True,
-        drop_last=True)
+        drop_last=True
+    )
 
     val_dataset = GoodViews(val_paths, y_val)
     val_loader = DataLoader(
@@ -432,7 +438,7 @@ def train_emphysema_with_lejepa(
     
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     clear_gpu()
-    epochs = 500
+    epochs = 300
     
     net = ConvNextEncoder(proj_dim=16, in_chans=1).to(device)
     sigreg = SIGReg().to(device)
@@ -471,7 +477,7 @@ def train_emphysema_with_lejepa(
         epochs,
         2e-3,
         1e-4,
-        0.02,
+        0.3,
         weights_filename,
         logging=logging
     )
@@ -510,7 +516,7 @@ def train_pca(train_ds, val_ds, test_ds, linear_probe=False):
     test_loader = DataLoader(test_ds, batch_size=64, shuffle=False, pin_memory=True)
     
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    epochs = 300
+    epochs = 100
     
     logging = dict()
     
@@ -654,37 +660,37 @@ def main():
         val_paths.append(train_val_paths[i])
         y_val.append(y_train_val[i])
         
+    train_emphysema_with_lejepa(
+        train_paths, y_train, val_paths, y_val, test_paths, y_test
+    )
+    #push_logs('docs: add lejepa training logs')
+    
+    train_emphysema_with_lejepa(
+        train_paths, y_train, val_paths, y_val, test_paths, y_test, True
+    )
+    #push_logs('docs: add lejepa training logs')
+        
+    train_dino(
+        train_paths, y_train, val_paths, y_val, test_paths, y_test
+    )
+    #push_logs('docs: add dinov2 training logs')
+        
     pca_train_ds, pca_val_ds, pca_test_ds = prepare_pca_datasets(
         train_paths, y_train, val_paths, y_val, test_paths, y_test
     )
     train_pca(pca_train_ds, pca_val_ds, pca_test_ds)
-    push_logs('docs: add pca training logs')
-
-    train_emphysema_with_lejepa(
-        train_paths, y_train, val_paths, y_val, test_paths, y_test
-    )
-    push_logs('docs: add lejepa training logs')
-    
-    train_dino(
-        train_paths, y_train, val_paths, y_val, test_paths, y_test
-    )
-    push_logs('docs: add dinov2 training logs')
+    #push_logs('docs: add pca training logs')
     
     train_pca(pca_train_ds, pca_val_ds, pca_test_ds, True)
-    push_logs('docs: add pca training logs')
+    #push_logs('docs: add pca training logs')
     
     del pca_train_ds, pca_val_ds, pca_test_ds
     gc.collect()
     
-    train_emphysema_with_lejepa(
-        train_paths, y_train, val_paths, y_val, test_paths, y_test, True
-    )
-    push_logs('docs: add lejepa training logs')
-    
     train_dino(
         train_paths, y_train, val_paths, y_val, test_paths, y_test, True
     )
-    push_logs('docs: add dinov2 training logs')
+    #push_logs('docs: add dinov2 training logs')
 
 if __name__ == '__main__':
     main()
