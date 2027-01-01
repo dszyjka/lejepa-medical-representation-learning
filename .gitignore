@@ -1,4 +1,6 @@
 *.pth
 *.joblib
+*.swp
+*.pkl
 
 .env
