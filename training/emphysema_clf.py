@@ -11,7 +11,7 @@ from models.lejepa import ConvNextEncoder, SIGReg
 import gc
 import pickle
 import subprocess
-from train_funcs import (
+from training.train_funcs import (
     evaluate_test_set,
     train_model,
     train_LeJEPA,
@@ -317,7 +317,7 @@ def train_emphysema_with_lejepa(
     
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     clear_gpu()
-    epochs = 300
+    epochs = 800
     
     net = ConvNextEncoder(proj_dim=16, in_chans=1).to(device)
     sigreg = SIGReg().to(device)
@@ -544,6 +544,7 @@ def main():
     )
     #push_logs('docs: add lejepa training logs')
     
+    '''
     train_emphysema_with_lejepa(
         train_paths, y_train, val_paths, y_val, test_paths, y_test, True
     )
@@ -570,6 +571,7 @@ def main():
         train_paths, y_train, val_paths, y_val, test_paths, y_test, True
     )
     #push_logs('docs: add dinov2 training logs')
+    '''
 
 if __name__ == '__main__':
     main()

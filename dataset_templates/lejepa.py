@@ -53,7 +53,6 @@ class BadViews(Dataset):
                     border_mode=0,
                     p=0.5,
                 ),
-                A.RandomBrightnessContrast(brightness_limit=0.1, contrast_limit=0.1, p=0.5),
                 A.GaussNoise(std_range=(0.01, 0.04), p=0.3),
             ])
         else:
@@ -85,15 +84,11 @@ class BadViews(Dataset):
 
         views = torch.stack([view, *aug_views], dim=0).unsqueeze(1)
         views = F.interpolate(views,
-                                self.target_size,
-                                mode="bilinear",
-                                align_corners=False,
-                                antialias=True
-                                )
-        
-        mean = views.mean(dim=(1,2,3), keepdim=True)
-        std = views.std(dim=(1,2,3), keepdim=True)
-        views = (views - mean) / (std + 1e-6)
+            self.target_size,
+            mode="bilinear",
+            align_corners=False,
+            antialias=True
+        )
 
         return views, label
         
