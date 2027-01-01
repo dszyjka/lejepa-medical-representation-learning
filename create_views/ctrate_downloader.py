@@ -44,7 +44,7 @@ def check_scan_correctness(img_np, threshold=10):
         return False
     return True
 
-def process_scan(scan, hf_token, file_lock, prepare_views_func):
+def process_scan(scan, hf_token, file_lock, prepare_views_func, pass_volume_as_path=False):
     repo_id = "ibrahimhamamci/CT-RATE"
     directory_name = "dataset/train/"
     # directory_name = "dataset/test"
@@ -68,6 +68,8 @@ def process_scan(scan, hf_token, file_lock, prepare_views_func):
                     f.write(f'{scan}\n')
                     f.flush()
             status = "incorrect"
+        elif pass_volume_as_path:
+            prepare_views_func(paths[1], paths[0], scan, meta_idx)
         else:
             prepare_views_func(paths[1], img, scan, meta_idx)
       
@@ -84,12 +86,12 @@ def process_scan(scan, hf_token, file_lock, prepare_views_func):
     return scan, status
 
 def delete_file(file):
-    if os.path.exists(file):
+    if file is not None and os.path.exists(file):
         os.remove(file)
         return True
     return False
 
-def run_download(prepare_views, scans):
+def run_download(prepare_views, scans, pass_volume_as_path=False):
     disable_progress_bars()
     hf_token = os.environ.get("HF_TOKEN")
     
@@ -100,7 +102,7 @@ def run_download(prepare_views, scans):
     with ThreadPoolExecutor(max_workers=6) as executor:
         futures = {
             executor.submit(
-                process_scan, scan, hf_token, lock, prepare_views
+                process_scan, scan, hf_token, lock, prepare_views, pass_volume_as_path
             ): scan
             for scan in scans
         }

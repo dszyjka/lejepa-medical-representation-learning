@@ -4,3 +4,5 @@
 *.pkl
 
 .env
+
+__pycache__

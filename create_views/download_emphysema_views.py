@@ -14,15 +14,16 @@ from scipy.spatial.transform import Rotation
 OUT_DIR = Path('/DATA512/ct-rate/emphysema-views')
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
-def extract_oblique_slice(volume,
-                          center_vox,
-                          u, 
-                          v,
-                          cval=-1024.0,
-                          spacing=(1.0, 1.0, 1.0),
-                          out_spacing=1.0,
-                          out_shape=(224, 224)
-                          ):
+def extract_oblique_slice(
+    volume,
+    center_vox,
+    u, 
+    v,
+    cval=-1024.0,
+    spacing=(1.0, 1.0, 1.0),
+    out_spacing=1.0,
+    out_shape=(224, 224)
+):
     H, W = out_shape
     spacing = np.asarray(spacing, dtype=np.float32)
     center_vox = np.asarray(center_vox, dtype=np.float32)
